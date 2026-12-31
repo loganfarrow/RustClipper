@@ -40,11 +40,13 @@ Changing the mic or replay length leaves the encoder running. Switching resoluti
 
 ## What it costs to run
 
-**RustClipper used 39% less private RAM than NVIDIA Instant Replay in three 4K tests.** It averaged 192.3 MiB across the runs, compared with 315.0 MiB for NVIDIA. The difference held in every run, from 118 to 128 MiB.
+**Run 1 · 40% less private RAM than NVIDIA Instant Replay.** At 4K, RustClipper used **191.5 MiB** with the microphone and desktop audio live. NVIDIA used **319.3 MiB**. RustClipper also used less CPU in this run, 0.21% versus 0.30%.
 
-The Rust tray used **2.6 MiB**. FFmpeg accounted for the remaining 189.7 MiB. The whole app came within 2.6 MiB of continuous FFmpeg. CPU usage was close, with NVIDIA averaging slightly lower.
+![Run 1 of 3 at 4K. RustClipper used 191.5 MiB and 0.21% CPU, NVIDIA Instant Replay 319.3 MiB and 0.30%, and continuous FFmpeg 189.7 MiB and 0.33%. Three-run averages appear beneath each value.](assets/resources.svg)
 
-![Mean private RAM and CPU across three 30-second runs. RustClipper used 192.3 MiB and 0.24%, NVIDIA Instant Replay 315.0 MiB and 0.21%, continuous FFmpeg 189.7 MiB and 0.30%.](assets/resources.svg)
+**The memory advantage held in all three runs.** RustClipper averaged 192.3 MiB against NVIDIA’s 315.0 MiB, a 39% reduction. The Rust tray used 2.6 MiB on average. FFmpeg used the other 189.7 MiB, about the same as the continuous encoder on its own.
+
+Run 1 was RustClipper’s strongest CPU result. NVIDIA used less CPU in runs 2 and 3 and averaged **0.21%** across all three, compared with **0.24%** for RustClipper and **0.30%** for continuous FFmpeg. All three recorded the same test pattern. NVIDIA used H.264 and both FFmpeg paths used AV1.
 
 **How does it run on its own?** With the other recorders off, RustClipper averaged 187.2 MiB and 0.19% CPU during a minute of desktop capture. With the 4K test pattern moving, it averaged 192.3 MiB and 0.30% CPU. These are short measurements on one PC.
 
@@ -67,7 +69,7 @@ FFplay scaled the same moving 1920 × 1080 test pattern to a 3840 × 2160 Direct
 | NVIDIA Instant Replay | 319.3 MiB · 0.30% | 314.9 MiB · 0.19% | 310.9 MiB · 0.15% |
 | Continuous FFmpeg | 189.7 MiB · 0.33% | 189.6 MiB · 0.28% | 189.7 MiB · 0.29% |
 
-Each cell shows mean private working set and share of total CPU capacity. For each run we summed process CPU time deltas and divided by elapsed time and 16 logical processors. The chart averages the three run means equally. The test player, NVIDIA settings window and unrelated driver services are excluded.
+Each cell shows mean private working set and share of total CPU capacity. For each run we summed process CPU time deltas and divided by elapsed time and 16 logical processors. The bars show Run 1. Each average gives equal weight to the three run means. The test player, NVIDIA settings window and unrelated driver services are excluded.
 
 The recorders used different codecs, audio sources and output paths. The continuous test skips disk writes. This comparison cannot tell you which codec looks better, how many frames a game loses, or whether every captured frame arrived on time.
 
@@ -90,6 +92,9 @@ These are estimates in decimal GB. Multiply the total bitrate in Mb/s by seconds
 The default 4K profile uses variable bitrate AV1 with a 40 Mb/s video target, a 60 Mb/s maximum setting and 192 kb/s AAC. A quiet desktop and a high-speed race can produce very different file sizes.
 
 ## Install on Windows
+
+> [!WARNING]
+> Microsoft Defender quarantined a local build during Windows startup testing. The detection is unresolved. Hold off on installation and [leave flagged files in quarantine](https://support.microsoft.com/en-us/windows/security/windows-security/protection-history-in-the-windows-security-app) pending review.
 
 You need 64-bit Windows, an NVIDIA GPU with AV1 encoding, a local NTFS `D:` drive with room above the 10 GB reserve, [stable Rust](https://rustup.rs/) and [FFmpeg](https://ffmpeg.org/download.html#build-windows) on PATH. Use a build with `gfxcapture` and `av1_nvenc`. We tested FFmpeg 8.1.2. The GNU Rust toolchain also needs MinGW-w64 `as`, `dlltool` and `windres`.
 
