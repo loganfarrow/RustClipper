@@ -146,7 +146,7 @@ pub fn recover(buffer: &Path, ring: &mut Ring, minutes: u32) -> Result<()> {
         let name = f.file_name();
         let Some((run, num)) = name
             .to_str()
-            .and_then(|s| s.strip_prefix("rd-"))
+            .and_then(|s| s.strip_prefix("RustClipper-"))
             .and_then(|s| s.strip_suffix(".mkv"))
             .and_then(|s| s.split_once('-'))
         else {
@@ -214,7 +214,7 @@ pub fn finish(cfg: &Settings, job: &Path) -> Result<(PathBuf, usize)> {
         } else {
             format!(" - Part {:02}", i + 1)
         };
-        let out = cfg.clips().join(format!("Replay {id}{suffix}.mp4"));
+        let out = cfg.clips().join(format!("RustClipper {id}{suffix}.mp4"));
         if result.is_none() {
             result = Some(out.clone());
         }
@@ -295,7 +295,7 @@ mod tests {
     use super::*;
     #[test]
     fn expiration_does_not_delete_a_pending_save() {
-        let dir = std::env::temp_dir().join(format!("rd-pinned-{}", now_ms()));
+        let dir = std::env::temp_dir().join(format!("RustClipper-pinned-{}", now_ms()));
         fs::create_dir(&dir).unwrap();
         let mut ring = Ring::default();
         let clip = dir.join("test.mkv");
@@ -313,11 +313,11 @@ mod tests {
     }
     #[test]
     fn restart_recovers_finalized_segments_only() {
-        let dir = std::env::temp_dir().join(format!("rd-recovery-{}", now_ms()));
+        let dir = std::env::temp_dir().join(format!("RustClipper-recovery-{}", now_ms()));
         fs::create_dir(&dir).unwrap();
         for suffix in ["00000001", "00000002"] {
             fs::write(
-                dir.join(format!("rd-1750000000000-{suffix}.mkv")),
+                dir.join(format!("RustClipper-1750000000000-{suffix}.mkv")),
                 [1, 2, 3],
             )
             .unwrap();
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn rejects_non_segment_names() {
         assert!(!own_name("../../test", "clip-", ".mkv"));
-        assert!(!own_name("rd-other.mkv", "rd-", ".mkv"));
-        assert!(own_name("rd-123-0001.mkv", "rd-", ".mkv"));
+        assert!(!own_name("RustClipper-other.mkv", "RustClipper-", ".mkv"));
+        assert!(own_name("RustClipper-123-0001.mkv", "RustClipper-", ".mkv"));
     }
 }

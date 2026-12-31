@@ -44,7 +44,7 @@
   <path d="M675 281L692 298" stroke="#b8d778"/>
   <text x="705" y="112" class="num ff">Continuous</text>
   <text x="705" y="136" class="meta">Full hour · 18 GB</text>
-  <text x="705" y="227" class="num rust">Rust Clipper</text>
+  <text x="705" y="227" class="num rust">RustClipper</text>
   <text x="705" y="251" class="meta">10 min · 3 GB</text>
   <text x="705" y="297" class="num nv">NVIDIA Instant Replay</text>
   <text x="705" y="321" class="meta">5 min · 1.5 GB</text>

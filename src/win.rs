@@ -11,9 +11,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::GetDiskFreeSpaceExW,
-    System::{
-        JobObjects::*, Performance::*, Registry::*, SystemInformation::GetLocalTime, Threading::*,
-    },
+    System::{JobObjects::*, Performance::*, SystemInformation::GetLocalTime, Threading::*},
     UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
 pub fn wide(v: impl AsRef<OsStr>) -> Vec<u16> {
@@ -32,7 +30,7 @@ pub fn error(msg: &str) {
         MessageBoxW(
             null_mut(),
             wide(msg).as_ptr(),
-            wide("Rust Clipper").as_ptr(),
+            wide("RustClipper").as_ptr(),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -56,38 +54,6 @@ pub fn free(path: &Path) -> u64 {
     }
     bytes
 }
-pub fn login(active: bool) -> Result<()> {
-    unsafe {
-        let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
-        let name = wide("ReplayDesk");
-        let mut reg = null_mut();
-        let ret = RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_SET_VALUE, &mut reg);
-        if ret != 0 {
-            return Err(io::Error::from_raw_os_error(ret as i32).into());
-        }
-        let ret = if active {
-            let arg = wide(format!(
-                "\"{}\" --login",
-                std::env::current_exe()?.display()
-            ));
-            RegSetValueExW(
-                reg,
-                name.as_ptr(),
-                0,
-                REG_SZ,
-                arg.as_ptr().cast(),
-                (arg.len() * 2) as u32,
-            )
-        } else {
-            RegDeleteValueW(reg, name.as_ptr())
-        };
-        RegCloseKey(reg);
-        if ret != 0 && (active || ret != ERROR_FILE_NOT_FOUND) {
-            return Err(io::Error::from_raw_os_error(ret as i32).into());
-        }
-    }
-    Ok(())
-}
 pub struct Handle(HANDLE);
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -98,7 +64,7 @@ impl Drop for Handle {
 }
 pub fn instance() -> Result<Option<Handle>> {
     unsafe {
-        let h = CreateMutexW(null(), 0, wide(r"Local\ReplayDesk_v1").as_ptr());
+        let h = CreateMutexW(null(), 0, wide(r"Local\RustClipper_v1").as_ptr());
         if h.is_null() {
             return Err(io::Error::last_os_error().into());
         }

@@ -21,7 +21,6 @@ use std::{
 #[serde(default)]
 struct Settings {
     active: bool,
-    login: bool,
     mic: bool,
     minutes: u32,
     height: u32,
@@ -34,13 +33,12 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             active: false,
-            login: false,
             mic: true,
             minutes: 10,
             height: 2160,
             fps: 60,
             quality: 25,
-            root: PathBuf::from(r"D:\ReplayDesk"),
+            root: PathBuf::from(r"D:\RustClipper"),
             ffmpeg: env::current_exe()
                 .unwrap_or_default()
                 .with_file_name("ffmpeg.exe"),
@@ -84,7 +82,7 @@ impl Settings {
 fn state_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("ReplayDesk")
+        PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("RustClipper")
     })
 }
 fn now_ms() -> u64 {
@@ -98,7 +96,7 @@ fn log(s: impl AsRef<str>) {
         eprintln!("{}", s.as_ref());
         return;
     }
-    let path = state_dir().join("replaydesk.log");
+    let path = state_dir().join("RustClipper.log");
     if path.metadata().is_ok_and(|m| m.len() > 512 * 1024) {
         let _ = fs::rename(&path, path.with_extension("old"));
     }
@@ -146,15 +144,8 @@ fn run() -> Result<()> {
     if matches!(arg, "--quit" | "--pause" | "--save") {
         return Ok(());
     }
-    let mut settings = Settings::load().context("Loading Rust Clipper settings")?;
-    if arg == "--login" && !settings.login {
-        return Ok(());
-    }
-    if arg == "--start" || arg == "--activate" {
-        if arg == "--activate" {
-            win::login(true)?;
-            settings.login = true;
-        }
+    let mut settings = Settings::load().context("Loading RustClipper settings")?;
+    if arg == "--start" {
         settings.active = true;
         settings.save()?;
     }

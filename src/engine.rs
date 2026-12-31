@@ -176,7 +176,7 @@ impl Capture {
         }
         let mut child = cmd
             .args(encoder(s))
-            .arg(format!("rd-{id}-%08d.mkv"))
+            .arg(format!("RustClipper-{id}-%08d.mkv"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -248,7 +248,7 @@ impl Capture {
         })
     }
     fn path(&self, n: u64) -> PathBuf {
-        self.dir.join(format!("rd-{}-{n:08}.mkv", self.id))
+        self.dir.join(format!("RustClipper-{}-{n:08}.mkv", self.id))
     }
     fn collect(&mut self, s: &Settings, ring: &mut Ring) -> Result<bool> {
         let before = self.seq;
@@ -508,9 +508,9 @@ mod tests {
     fn simulated_replay() {
         let cfg = Settings {
             active: true,
-            root: std::env::temp_dir().join(format!("replaydesk-test-{}", now_ms())),
+            root: std::env::temp_dir().join(format!("RustClipper-test-{}", now_ms())),
             height: 1080,
-            ffmpeg: std::env::var("RD_FFMPEG").unwrap().into(),
+            ffmpeg: std::env::var("RUSTCLIPPER_FFMPEG").unwrap().into(),
             ..Default::default()
         };
         let probe = cfg.ffmpeg.with_file_name("ffprobe.exe");

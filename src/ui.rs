@@ -8,7 +8,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-const CLASS: &str = "ReplayDesk.Tray.v1";
+const CLASS: &str = "RustClipper.Tray.v1";
 const TRAY: u32 = WM_APP + 21;
 const CONTROL: u32 = WM_APP + 22;
 const OPEN: usize = 1;
@@ -16,7 +16,6 @@ const SAVE: usize = 2;
 const PAUSE: usize = 3;
 const QUIT: usize = 4;
 const MIC: usize = 5;
-const LOGIN: usize = 6;
 const CLIPS: usize = 7;
 const ALL: usize = 8;
 const LOG: usize = 9;
@@ -165,7 +164,7 @@ impl Tray {
         let mut d = self.data();
         d.uFlags = NIF_INFO;
         d.dwInfoFlags = if ok { NIIF_INFO } else { NIIF_WARNING };
-        put(&mut d.szInfoTitle, "Rust Clipper");
+        put(&mut d.szInfoTitle, "RustClipper");
         put(&mut d.szInfo, msg);
         unsafe {
             Shell_NotifyIconW(NIM_MODIFY, &d);
@@ -178,7 +177,7 @@ impl Tray {
             (g.clone(), n)
         };
         let tip = format!(
-            "Rust Clipper  •  {}  •  {}\nMic {}  •  Desktop audio {}\n{}",
+            "RustClipper  •  {}  •  {}\nMic {}  •  Desktop audio {}\n{}",
             st.phase,
             clock(st.seconds.min(self.cfg.minutes * 60)),
             mic(&self.cfg, &st),
@@ -217,7 +216,7 @@ impl Tray {
                 m,
                 0,
                 &format!(
-                    "Rust Clipper    •    {}    {}",
+                    "RustClipper    •    {}    {}",
                     st.phase,
                     clock(st.seconds.min(s.minutes * 60))
                 ),
@@ -242,7 +241,8 @@ impl Tray {
                 );
             }
             divider(m);
-            item(m, SAVE, &format!("Save last {} min\tAlt+F10", s.minutes));
+            let key = if self.save_hotkey { "\tAlt+F10" } else { "" };
+            item(m, SAVE, &format!("Save last {} min{key}", s.minutes));
             let recent = CreatePopupMenu();
             for (i, &n) in SAVE_RECENT.iter().enumerate() {
                 if n <= s.minutes * 60 {
@@ -312,12 +312,6 @@ impl Tray {
                 }
                 .into()
             });
-            text(
-                m,
-                LOGIN,
-                "Start at sign-in",
-                if s.login { MF_CHECKED } else { 0 },
-            );
             divider(m);
             item(m, LOG, "Open recorder log");
             item(m, QUIT, "Quit and discard unsaved replay");
@@ -358,17 +352,13 @@ impl Tray {
             PAUSE => next.active = !next.active,
             PAUSE_ONLY => next.active = false,
             RESUME => next.active = true,
-            LOGIN => {
-                next.login = !next.login;
-                win::login(next.login)?;
-            }
             CLIPS => {
                 fs::create_dir_all(next.clips())?;
                 win::open(&next.clips());
                 return Ok(true);
             }
             LOG => {
-                win::open(&state_dir().join("replaydesk.log"));
+                win::open(&state_dir().join("RustClipper.log"));
                 return Ok(true);
             }
             20..=27 => next.minutes = MINUTES[id - 20],
@@ -378,12 +368,7 @@ impl Tray {
             _ => return Ok(true),
         }
         if next != self.cfg {
-            if let Err(e) = next.save() {
-                if id == LOGIN {
-                    let _ = win::login(self.cfg.login);
-                }
-                return Err(e);
-            }
+            next.save()?;
             self.tx.send(Action::Apply(next.clone()))?;
             self.cfg = next;
             log(format!(
@@ -397,38 +382,20 @@ impl Tray {
         Ok(true)
     }
 }
-// Some drivers keep the standard replay shortcuts reserved even after disabling
-// their overlay. In that case sample only the two shortcut combinations.
-fn pressed_edges(was: &mut [bool; 2], now: [bool; 2]) -> Option<usize> {
-    let first = now[0] && !was[0];
-    let second = now[1] && !was[1];
-    *was = now;
-    if first {
-        Some(SAVE)
-    } else if second {
-        Some(OPEN)
-    } else {
-        None
+fn shortcut_message(save: bool, menu: bool) -> &'static str {
+    match (save, menu) {
+        (true, true) => "Alt+F10 saves a clip. Alt+Z opens controls.",
+        (true, false) => "Alt+F10 saves a clip. Open controls from the tray.",
+        (false, true) => "Alt+F10 is unavailable. Use Alt+Z to save from the menu.",
+        _ => "Shortcuts unavailable. Use the tray icon to save a clip.",
     }
 }
-fn fallback(tray: &Tray, was: &mut [bool; 2]) -> Option<usize> {
-    let down = |key: u16| unsafe { GetAsyncKeyState(key as i32) < 0 };
-    let alt = down(VK_MENU) && !down(VK_CONTROL) && !down(VK_SHIFT);
-    pressed_edges(
-        was,
-        [
-            alt && !tray.save_hotkey && down(VK_F10),
-            alt && !tray.menu_hotkey && down(b'Z' as u16),
-        ],
-    )
-}
 #[test]
-fn hotkeys_fire_once_per_press() {
-    let mut held = [false; 2];
-    assert_eq!(pressed_edges(&mut held, [true, false]), Some(SAVE));
-    assert_eq!(pressed_edges(&mut held, [true, false]), None);
-    assert_eq!(pressed_edges(&mut held, [false, false]), None);
-    assert_eq!(pressed_edges(&mut held, [false, true]), Some(OPEN));
+fn only_advertise_available_shortcuts() {
+    assert!(!shortcut_message(false, false).contains("Alt"));
+    assert!(!shortcut_message(true, false).contains("Alt+Z"));
+    assert!(!shortcut_message(false, true).contains("Alt+F10 saves"));
+    assert!(shortcut_message(true, true).contains("Alt+F10 saves"));
 }
 pub fn run(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>, show: bool) -> Result<()> {
     unsafe {
@@ -446,7 +413,7 @@ pub fn run(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>, show: bool) 
         let h = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             class.as_ptr(),
-            wide("Rust Clipper").as_ptr(),
+            wide("RustClipper").as_ptr(),
             WS_POPUP,
             0,
             0,
@@ -484,13 +451,14 @@ pub fn run(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>, show: bool) 
             "Tray added={}  Alt+F10={}  Alt+Z={}",
             tray.added, tray.save_hotkey, tray.menu_hotkey
         ));
-        let mut held = [false; 2];
-        if !save_hotkey || !menu_hotkey {
-            log("Reserved hotkeys use key-state fallback");
-            SetTimer(h, 2, 16, None);
-        }
         if tray.cfg.active {
-            tray.balloon(true,if tray.cfg.mic{"Desktop and microphone capture enabled. Alt+F10 saves a clip. Alt+Z opens controls."}else{"Desktop capture enabled. Microphone muted. Alt+Z opens controls."})
+            let mic = if tray.cfg.mic {
+                "microphone on"
+            } else {
+                "microphone muted"
+            };
+            let help = shortcut_message(save_hotkey, menu_hotkey);
+            tray.balloon(true, &format!("Desktop capture enabled, {mic}. {help}"));
         }
         if show {
             PostMessageW(h, CONTROL, OPEN, 0);
@@ -502,10 +470,6 @@ pub fn run(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>, show: bool) 
                 WM_HOTKEY | CONTROL => m.wParam,
                 TRAY if matches!(m.lParam as u32, WM_RBUTTONUP | WM_LBUTTONUP) => OPEN,
                 TRAY if m.lParam as u32 == NIN_BALLOONUSERCLICK => CLIPS,
-                WM_TIMER if m.wParam == 2 => match fallback(&tray, &mut held) {
-                    Some(cmd) => cmd,
-                    None => continue,
-                },
                 WM_TIMER => {
                     tray.refresh();
                     continue;
@@ -528,7 +492,6 @@ pub fn run(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>, show: bool) 
             }
         }
         KillTimer(h, 1);
-        KillTimer(h, 2);
         UnregisterHotKey(h, 1);
         UnregisterHotKey(h, 2);
         Shell_NotifyIconW(NIM_DELETE, &tray.data());

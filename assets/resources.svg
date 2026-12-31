@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 326" width="960" height="326" role="img" aria-labelledby="title desc">
   <title id="title">What three 4K recorders used</title>
-  <desc id="desc">Mean private RAM and CPU in one 30-second test. Rust Clipper used 194.6 MiB and 0.23%, NVIDIA Instant Replay 318.8 MiB and 0.21%, continuous FFmpeg 189.7 MiB and 0.25%.</desc>
+  <desc id="desc">Mean private RAM and CPU across three 30-second runs. RustClipper used 192.3 MiB and 0.24%, NVIDIA Instant Replay 315.0 MiB and 0.21%, continuous FFmpeg 189.7 MiB and 0.30%.</desc>
   <style>
     text { font-family: "Segoe UI", "DejaVu Sans", sans-serif; fill: #fff1db; font-size: 18px }
     .meta { font-size: 15px; fill: #c3c2ca }
@@ -15,29 +15,29 @@
   </style>
   <rect width="100%" height="100%" fill="#19181f" rx="18"/>
   <text class="caption" x="32" y="36">MEASURED</text>
-  <text class="meta" x="928" y="36" text-anchor="end">3840 × 2160  /  60 fps target  /  30 seconds</text>
+  <text class="meta" x="928" y="36" text-anchor="end">3840 × 2160  /  60 fps target  /  3 × 30 seconds</text>
   <path class="grid" d="M32 56H928"/>
   <text class="head" x="32" y="91">Recorder</text>
   <text class="head" x="334" y="91">Private RAM</text>
   <text class="head" x="666" y="91">CPU share</text>
   <g transform="translate(0 128)">
-    <text x="32" y="4" class="num">Rust Clipper</text>
+    <text x="32" y="4" class="num">RustClipper</text>
     <text x="32" y="26" class="meta">Tray + FFmpeg · AV1</text>
     <rect x="334" width="215" height="14" rx="4" class="track"/>
-    <rect x="334" width="119.53" height="14" rx="4" class="rust"/>
-    <text x="634" y="14" text-anchor="end" class="num">194.6</text>
+    <rect x="334" width="118.11" height="14" rx="4" class="rust"/>
+    <text x="634" y="14" text-anchor="end" class="num">192.3</text>
     <rect x="666" width="180" height="14" rx="4" class="track"/>
-    <rect x="666" width="138.7" height="14" rx="4" class="rust"/>
-    <text x="928" y="14" text-anchor="end" class="num">0.23%</text>
+    <rect x="666" width="86.33" height="14" rx="4" class="rust"/>
+    <text x="928" y="14" text-anchor="end" class="num">0.24%</text>
   </g>
   <g transform="translate(0 187)">
     <text x="32" y="4" class="num">NVIDIA Instant Replay</text>
     <text x="32" y="26" class="meta">Overlay + capture host · H.264</text>
     <rect x="334" width="215" height="14" rx="4" class="track"/>
-    <rect x="334" width="195.81" height="14" rx="4" class="nv"/>
-    <text x="634" y="14" text-anchor="end" class="num">318.8</text>
+    <rect x="334" width="193.53" height="14" rx="4" class="nv"/>
+    <text x="634" y="14" text-anchor="end" class="num">315.0</text>
     <rect x="666" width="180" height="14" rx="4" class="track"/>
-    <rect x="666" width="126.98" height="14" rx="4" class="nv"/>
+    <rect x="666" width="75.79" height="14" rx="4" class="nv"/>
     <text x="928" y="14" text-anchor="end" class="num">0.21%</text>
   </g>
   <g transform="translate(0 246)">
@@ -47,13 +47,13 @@
     <rect x="334" width="116.51" height="14" rx="4" class="ff"/>
     <text x="634" y="14" text-anchor="end" class="num">189.7</text>
     <rect x="666" width="180" height="14" rx="4" class="track"/>
-    <rect x="666" width="148.46" height="14" rx="4" class="ff"/>
-    <text x="928" y="14" text-anchor="end" class="num">0.25%</text>
+    <rect x="666" width="108.60" height="14" rx="4" class="ff"/>
+    <text x="928" y="14" text-anchor="end" class="num">0.30%</text>
   </g>
   <g class="meta">
     <text x="334" y="304" class="meta">0</text>
     <text x="549" y="304" text-anchor="end" class="meta">350 MiB</text>
     <text x="666" y="304" class="meta">0</text>
-    <text x="846" y="304" text-anchor="end" class="meta">0.30%</text>
+    <text x="846" y="304" text-anchor="end" class="meta">0.50%</text>
   </g>
 </svg>
