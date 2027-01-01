@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" role="img" aria-labelledby="title desc">
-  <title id="title">4K capture · Run 1 of 3</title>
-  <desc id="desc">Run 1 of 3 at 4K. RustClipper used 191.5 MiB and 0.21% CPU, NVIDIA Instant Replay 319.3 MiB and 0.30%, and continuous FFmpeg 189.7 MiB and 0.33%. Three-run averages appear beneath each value.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 268" width="960" height="268" role="img" aria-labelledby="title desc">
+  <title id="title">Recording 4K at 60 fps</title>
+  <desc id="desc">RustClipper used 189.5 MiB of private RAM and 0.21% CPU. NVIDIA Instant Replay used 307.4 MiB and 0.13%.</desc>
   <style>
     text { font-family: "Segoe UI", "DejaVu Sans", sans-serif; fill: #fff1db; font-size: 18px }
     .meta { font-size: 15px; fill: #c3c2ca }
@@ -8,56 +8,35 @@
     .num { font-weight: 650; font-variant-numeric: tabular-nums }
     .caption { font-weight: 700; letter-spacing: 2px; font-size: 16px; fill: #ff9858 }
     .grid { fill: none; stroke: #393842 }
-    .average { font-size: 15px; fill: #c3c2ca; font-variant-numeric: tabular-nums }
     .track { fill: #302f38 }
     .rust { fill: #ff8844 }
     .nv { fill: #b8d778 }
-    .ff { fill: #80d2db }
   </style>
   <rect width="100%" height="100%" fill="#19181f" rx="18"/>
-  <text class="caption" x="32" y="37">RUN 1 OF 3</text>
-  <text class="meta" x="928" y="37" text-anchor="end">3840 × 2160  /  60 fps target  /  30 seconds</text>
+  <text class="caption" x="32" y="37">38% LESS MEMORY</text>
+  <text class="meta" x="928" y="37" text-anchor="end">Recording 3840 × 2160 at 60 fps</text>
   <path class="grid" d="M32 57H928"/>
   <text class="head" x="32" y="94">Recorder</text>
   <text class="head" x="330" y="94">Private RAM</text>
-  <text class="head" x="661" y="94">CPU share</text>
+  <text class="head" x="661" y="94">CPU</text>
   <g transform="translate(0 125)">
     <text x="32" y="14" class="num">RustClipper</text>
-    <text x="32" y="39" class="meta">Tray + FFmpeg · AV1</text>
+    <text x="32" y="37" class="meta">AV1</text>
     <rect x="330" width="183" height="16" rx="4" class="track"/>
-    <rect x="330" width="100.15" height="16" rx="4" class="rust"/>
-    <text x="632" y="15" text-anchor="end" class="num">191.5 MiB</text>
-    <text x="632" y="39" text-anchor="end" class="average">Avg 192.3 MiB</text>
+    <rect x="330" width="99.1" height="16" rx="4" class="rust"/>
+    <text x="632" y="15" text-anchor="end" class="num">189.5 MiB</text>
     <rect x="661" width="174" height="16" rx="4" class="track"/>
-    <rect x="661" width="92.06" height="16" rx="4" class="rust"/>
+    <rect x="661" width="91.4" height="16" rx="4" class="rust"/>
     <text x="928" y="15" text-anchor="end" class="num">0.21%</text>
-    <text x="928" y="39" text-anchor="end" class="average">Avg 0.24%</text>
   </g>
-  <g transform="translate(0 203)">
+  <g transform="translate(0 195)">
     <text x="32" y="14" class="num">NVIDIA Instant Replay</text>
-    <text x="32" y="39" class="meta">Overlay + capture host · H.264</text>
+    <text x="32" y="37" class="meta">H.264</text>
     <rect x="330" width="183" height="16" rx="4" class="track"/>
-    <rect x="330" width="166.97" height="16" rx="4" class="nv"/>
-    <text x="632" y="15" text-anchor="end" class="num">319.3 MiB</text>
-    <text x="632" y="39" text-anchor="end" class="average">Avg 315.0 MiB</text>
+    <rect x="330" width="160.7" height="16" rx="4" class="nv"/>
+    <text x="632" y="15" text-anchor="end" class="num">307.4 MiB</text>
     <rect x="661" width="174" height="16" rx="4" class="track"/>
-    <rect x="661" width="128.88" height="16" rx="4" class="nv"/>
-    <text x="928" y="15" text-anchor="end" class="num">0.30%</text>
-    <text x="928" y="39" text-anchor="end" class="average">Avg 0.21%</text>
+    <rect x="661" width="56.6" height="16" rx="4" class="nv"/>
+    <text x="928" y="15" text-anchor="end" class="num">0.13%</text>
   </g>
-  <g transform="translate(0 281)">
-    <text x="32" y="14" class="num">Continuous FFmpeg</text>
-    <text x="32" y="39" class="meta">Silent audio · AV1 · null output</text>
-    <rect x="330" width="183" height="16" rx="4" class="track"/>
-    <rect x="330" width="99.17" height="16" rx="4" class="ff"/>
-    <text x="632" y="15" text-anchor="end" class="num">189.7 MiB</text>
-    <text x="632" y="39" text-anchor="end" class="average">Avg 189.7 MiB</text>
-    <rect x="661" width="174" height="16" rx="4" class="track"/>
-    <rect x="661" width="144.46" height="16" rx="4" class="ff"/>
-    <text x="928" y="15" text-anchor="end" class="num">0.33%</text>
-    <text x="928" y="39" text-anchor="end" class="average">Avg 0.30%</text>
-  </g>
-  <path class="grid" d="M32 344H928"/>
-  <text class="meta" x="32" y="373">Bars show Run 1. Averages include all three runs.</text>
-  <text class="meta" x="928" y="373" text-anchor="end">Scales  0–350 MiB  /  0–0.40% CPU</text>
 </svg>

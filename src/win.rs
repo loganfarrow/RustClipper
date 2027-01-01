@@ -1,25 +1,29 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use std::{
-    ffi::OsStr,
-    io,
-    mem::{size_of, zeroed},
-    os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
-    path::Path,
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::{Path, PathBuf},
     process::{Child, Command},
-    ptr::{null, null_mut},
+    sync::{LazyLock, OnceLock},
 };
-use windows_sys::Win32::{
-    Foundation::*,
-    Storage::FileSystem::GetDiskFreeSpaceExW,
-    System::{JobObjects::*, Performance::*, SystemInformation::GetLocalTime, Threading::*},
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+use windows::{
+    Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
+        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+        Storage::FileSystem::GetDiskFreeSpaceExW,
+        System::{
+            Com::*, JobObjects::*, Performance::*, Registry::*, StationsAndDesktops::*,
+            SystemInformation::GetLocalTime, Threading::*,
+        },
+        UI::{Shell::*, WindowsAndMessaging::*},
+    },
+    core::{HSTRING, PCWSTR, PWSTR, w},
 };
-pub fn wide(v: impl AsRef<OsStr>) -> Vec<u16> {
-    v.as_ref().encode_wide().chain(Some(0)).collect()
-}
+
 pub fn stamp() -> String {
-    let mut t = SYSTEMTIME::default();
-    unsafe { GetLocalTime(&mut t) };
+    let t = unsafe { GetLocalTime() };
     format!(
         "{:04}-{:02}-{:02} {:02}-{:02}-{:02}-{:03}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
@@ -28,9 +32,9 @@ pub fn stamp() -> String {
 pub fn error(msg: &str) {
     unsafe {
         MessageBoxW(
-            null_mut(),
-            wide(msg).as_ptr(),
-            wide("RustClipper").as_ptr(),
+            None,
+            &HSTRING::from(msg),
+            w!("RustClipper"),
             MB_OK | MB_ICONERROR,
         );
     }
@@ -38,79 +42,184 @@ pub fn error(msg: &str) {
 pub fn open(path: &Path) {
     unsafe {
         ShellExecuteW(
-            null_mut(),
-            wide("open").as_ptr(),
-            wide(path).as_ptr(),
-            null(),
-            null(),
+            None,
+            w!("open"),
+            &HSTRING::from(path),
+            None,
+            None,
             SW_SHOWNORMAL,
         );
     }
 }
-pub fn free(path: &Path) -> u64 {
+pub fn free(path: &Path) -> Result<u64> {
     let mut bytes = 0;
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(path), Some(&mut bytes), None, None) }
+        .with_context(|| format!("Checking free space on {}", path.display()))?;
+    Ok(bytes)
+}
+/// Returns None when RustClipper is already running.
+pub fn instance() -> Result<Option<OwnedHandle>> {
     unsafe {
-        GetDiskFreeSpaceExW(wide(path).as_ptr(), &mut bytes, null_mut(), null_mut());
-    }
-    bytes
-}
-pub struct Handle(HANDLE);
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
+        let mutex = CreateMutexW(None, false, w!(r"Local\RustClipper_v1"))?;
+        let running = GetLastError() == ERROR_ALREADY_EXISTS;
+        let mutex = OwnedHandle::from_raw_handle(mutex.0);
+        Ok((!running).then_some(mutex))
     }
 }
-pub fn instance() -> Result<Option<Handle>> {
-    unsafe {
-        let h = CreateMutexW(null(), 0, wide(r"Local\RustClipper_v1").as_ptr());
-        if h.is_null() {
-            return Err(io::Error::last_os_error().into());
-        }
-        let held = GetLastError() == ERROR_ALREADY_EXISTS;
-        let guard = Handle(h);
-        Ok(if held { None } else { Some(guard) })
+
+/// Windows closes this handle when the app ends, even in a crash, and stops every process in the job.
+static JOB: LazyLock<windows::core::Result<OwnedHandle>> = LazyLock::new(|| unsafe {
+    let job = CreateJobObjectW(None, None)?;
+    let owned = OwnedHandle::from_raw_handle(job.0);
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        (&raw const info).cast(),
+        size_of_val(&info) as u32,
+    )?;
+    Ok(owned)
+});
+/// Start a hidden process that cannot outlive the app.
+pub fn spawn(cmd: &mut Command) -> Result<Child> {
+    let job = JOB.as_ref().map_err(Clone::clone)?;
+    let mut child = cmd
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .context("Starting FFmpeg")?;
+    let bound = unsafe {
+        AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle()))
+    };
+    if let Err(e) = bound {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.into());
     }
+    Ok(child)
 }
-pub fn command(exe: &Path) -> Command {
-    let mut c = Command::new(exe);
-    c.creation_flags(CREATE_NO_WINDOW);
-    c
-}
-// Bind each recorder to its own job. Closing the app also stops capture on a crash.
-pub fn bind(p: &mut Child) -> Result<Handle> {
-    unsafe {
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null() {
-            bail!("Could not create capture job")
-        }
-        let guard = Handle(job);
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ) == 0
-            || AssignProcessToJobObject(job, p.as_raw_handle()) == 0
-        {
-            return Err(io::Error::last_os_error().into());
-        }
-        Ok(guard)
-    }
-}
+
+/// The performance counter in 100 ns units, the clock WASAPI uses for its timestamps.
 pub fn qpc() -> u64 {
-    static F: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    static FREQUENCY: OnceLock<i64> = OnceLock::new();
+    // Neither call can fail on Windows XP or later.
     unsafe {
-        let freq = *F.get_or_init(|| {
+        let frequency = *FREQUENCY.get_or_init(|| {
             let mut f = 0;
-            QueryPerformanceFrequency(&mut f);
+            let _ = QueryPerformanceFrequency(&mut f);
             f
         });
         let mut t = 0;
-        QueryPerformanceCounter(&mut t);
-        ((t as u128 * 10_000_000) / freq as u128) as u64
+        let _ = QueryPerformanceCounter(&mut t);
+        ((t as u128 * 10_000_000) / frequency as u128) as u64
+    }
+}
+
+/// The primary display's DXGI output index, width and height in pixels.
+pub fn primary_display() -> Result<(u32, u32, u32)> {
+    unsafe {
+        // DXGI lists the adapter that owns the primary display first.
+        let adapter = CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?;
+        let mut index = 0;
+        loop {
+            let output = adapter
+                .EnumOutputs(index)
+                .context("No primary display found")?;
+            let area = output.GetDesc()?.DesktopCoordinates;
+            // Windows places the primary display at the origin.
+            if (area.left, area.top) == (0, 0) {
+                return Ok((index, area.right as u32, area.bottom as u32));
+            }
+            index += 1;
+        }
+    }
+}
+/// False on the lock screen and during a UAC prompt, when Windows blocks desktop capture.
+pub fn desktop_visible() -> bool {
+    unsafe {
+        OpenInputDesktop(Default::default(), false, DESKTOP_READOBJECTS)
+            .and_then(|desktop| CloseDesktop(desktop))
+            .is_ok()
+    }
+}
+
+const STARTUP: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const NAME: PCWSTR = w!("RustClipper");
+pub fn starts_with_windows() -> bool {
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            STARTUP,
+            NAME,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            None,
+        )
+    }
+    .is_ok()
+}
+pub fn start_with_windows(on: bool) -> Result<()> {
+    unsafe {
+        if on {
+            let exe = std::env::current_exe()?;
+            let command = HSTRING::from(format!("\"{}\" --startup", exe.display()));
+            // The size is in bytes and includes the closing null.
+            let size = (command.len() as u32 + 1) * 2;
+            let data = Some(command.as_ptr().cast());
+            RegSetKeyValueW(HKEY_CURRENT_USER, STARTUP, NAME, REG_SZ.0, data, size)
+        } else {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, STARTUP, NAME)
+        }
+    }
+    .ok()
+    .context("Changing Start with Windows")
+}
+
+/// COM for the current thread. Declare it before any COM object so that it drops last.
+pub struct Com;
+impl Com {
+    pub fn new(model: COINIT) -> Result<Self> {
+        unsafe { CoInitializeEx(None, model) }
+            .ok()
+            .context("Starting COM")?;
+        Ok(Self)
+    }
+}
+impl Drop for Com {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() }
+    }
+}
+/// Copy a string that COM allocated, then free the original.
+pub fn take_string(s: PWSTR) -> Result<String> {
+    unsafe {
+        let copy = s.to_string();
+        CoTaskMemFree(Some(s.0.cast()));
+        Ok(copy?)
+    }
+}
+pub fn videos() -> Result<PathBuf> {
+    let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) }?;
+    Ok(take_string(path)?.into())
+}
+/// Show the Windows folder picker. Returns None if it was cancelled.
+pub fn pick_folder(current: &Path) -> Result<Option<PathBuf>> {
+    let _com = Com::new(COINIT_APARTMENTTHREADED)?;
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.SetTitle(w!("Choose where RustClipper saves clips"))?;
+        if let Ok(folder) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(current), None)
+        {
+            dialog.SetFolder(&folder)?;
+        }
+        if dialog.Show(None).is_err() {
+            return Ok(None);
+        }
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        Ok(Some(take_string(path)?.into()))
     }
 }

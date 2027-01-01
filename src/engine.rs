@@ -5,210 +5,116 @@ use super::{
 };
 use std::{
     io::{BufRead, BufReader},
-    process::{Child, Stdio},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     thread,
     time::{Duration, Instant},
 };
 
-fn encoder(s: &Settings) -> Vec<String> {
-    let max = match s.height {
-        2160 => 60,
-        1440 => 40,
-        _ => 24,
-    };
-    let target = match s.height {
-        2160 => 40,
-        1440 => 25,
-        _ => 15,
-    };
-    let gop = (s.fps * STEP).to_string();
-    [
-        "-map",
-        "[v]",
-        "-map",
-        "0:a",
-        "-c:v",
-        "av1_nvenc",
-        "-preset",
-        "p4",
-        "-surfaces",
-        "6",
-        "-delay",
-        "2",
-        "-bf",
-        "0",
-        "-rc",
-        "vbr",
-        "-cq",
-        &s.quality.to_string(),
-        "-b:v",
-        &format!("{target}M"),
-        "-maxrate",
-        &format!("{max}M"),
-        "-bufsize",
-        &format!("{}M", max * 2),
-        "-g",
-        &gop,
-        "-forced-idr",
-        "1",
-        "-force_key_frames",
-        &format!("expr:gte(t,n_forced*{STEP})"),
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-f",
-        "segment",
-        "-segment_time",
-        &STEP.to_string(),
-        "-reset_timestamps",
-        "1",
-        "-segment_format",
-        "matroska",
-    ]
-    .iter()
-    .map(|v| v.to_string())
-    .collect()
+struct Video {
+    /// The FFmpeg filter that produces it.
+    filter: String,
+    /// Width, height and frame rate. Runs that share a format join into one clip.
+    format: String,
 }
-fn filter(s: &Settings, dda: bool, epoch: u64) -> String {
-    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::*};
-    let monitor =
-        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) } as usize;
-    let (w, h, fps) = (s.height * 16 / 9, s.height, s.fps);
-    let source = if dda {
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        unsafe { GetMonitorInfoW(monitor as _, &mut info) };
-        let r = info.rcMonitor;
-        let extra = if (r.right - r.left, r.bottom - r.top) == (w as i32, h as i32) {
-            String::new()
-        } else {
-            format!(",hwdownload,format=bgra,scale={w}:{h},format=nv12")
-        };
-        format!("ddagrab=output_idx=0:framerate={fps}:dup_frames=1{extra}")
+/// The number is the capture's start time in milliseconds.
+type Source = fn(&Settings, u64) -> Result<Video>;
+
+/// The primary display through desktop duplication, which repeats frames while the screen is still.
+fn desktop(s: &Settings, epoch: u64) -> Result<Video> {
+    let (output, width, height) = win::primary_display()?;
+    let fps = s.fps;
+    // Native frames stay on the GPU. FFmpeg 8.1 cannot scale them there on NVIDIA.
+    let (w, h, scale) = if s.height < height {
+        let (w, h) = ((width * s.height / height) & !1, s.height);
+        let scale = format!(",hwdownload,format=bgra,scale={w}:{h}:flags=area,format=nv12");
+        (w, h, scale)
     } else {
-        format!(
-            "gfxcapture=hmonitor={monitor}:capture_cursor=1:max_framerate={fps}:width={w}:height={h}:resize_mode=scale_aspect:scale_mode=bicubic"
-        )
+        (width, height, String::new())
     };
     // WASAPI starts before the first screen frame. Pad that gap to keep A/V aligned.
-    format!(
-        "{source},setpts='PTS-STARTPTS+if(eq(N,0),st(0,max(0,(RTCTIME-{epoch}000)/1000000/TB)),ld(0))',fps=fps={fps}:start_time=0[v]"
-    )
+    let filter = format!(
+        "ddagrab=output_idx={output}:framerate={fps}{scale},setpts='PTS-STARTPTS+if(eq(N,0),st(0,max(0,(RTCTIME-{epoch}000)/1000000/TB)),ld(0))',fps=fps={fps}:start_time=0[v]"
+    );
+    let format = format!("{w}x{h}x{fps}");
+    Ok(Video { filter, format })
 }
+fn recorder(s: &Settings, video: &str) -> Command {
+    let (target, max) = match s.height {
+        2160 => (40, 60),
+        1440 => (25, 40),
+        _ => (15, 24),
+    };
+    let mut cmd = Command::new(&s.ffmpeg);
+    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
+        .args(["-init_hw_device", "d3d11va", "-thread_queue_size", "256"])
+        .args(["-probesize", "32", "-analyzeduration", "0"])
+        .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"])
+        .args(["-filter_complex", video])
+        .args(["-map", "[v]", "-map", "0:a", "-c:v", "av1_nvenc"])
+        .args(["-preset", "p4", "-surfaces", "6", "-delay", "2", "-bf", "0"])
+        .args(["-rc", "vbr", "-cq", &s.quality.to_string()])
+        .args([
+            "-b:v",
+            &format!("{target}M"),
+            "-maxrate",
+            &format!("{max}M"),
+        ])
+        .args(["-bufsize", &format!("{}M", max * 2)])
+        .args(["-g", &(s.fps * STEP).to_string(), "-forced-idr", "1"])
+        .args(["-force_key_frames", &format!("expr:gte(t,n_forced*{STEP})")])
+        .args(["-c:a", "aac", "-b:a", "192k"])
+        .args(["-f", "segment", "-segment_time", &STEP.to_string()])
+        .args(["-reset_timestamps", "1", "-segment_format", "matroska"])
+        // Print the name of each piece once it is finished.
+        .args(["-segment_list", "pipe:1", "-segment_list_type", "flat"]);
+    cmd
+}
+
 struct Capture {
     child: Child,
-    _job: win::Handle,
     audio: Arc<AudioState>,
     pump: Option<thread::JoinHandle<()>>,
-    progress: Arc<AtomicU64>,
-    id: u64,
-    seq: u64,
+    finished: Arc<AtomicU64>,
     dir: PathBuf,
+    id: u64,
+    format: String,
+    /// Pieces already in the buffer. The piece with this number is still being written.
+    seq: u64,
     birth: Instant,
     last: Instant,
-    dda: bool,
 }
 impl Capture {
-    fn start(s: &Settings, dda: bool, synthetic: bool) -> Result<Self> {
-        let dir = s.root.join("Buffer");
+    fn start(s: &Settings, source: Source) -> Result<Self> {
+        let dir = s.buffer();
         fs::create_dir_all(&dir)?;
-        fs::create_dir_all(s.clips())?;
-        anyhow::ensure!(
-            win::free(&dir) > RESERVE + 500_000_000,
+        ensure!(
+            win::free(&dir)? > RESERVE + 500_000_000,
             "Less than 10.5 GB free on the replay drive"
         );
         let id = now_ms();
-        let mut cmd = win::command(&s.ffmpeg);
-        cmd.current_dir(&dir).args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostats",
-            "-progress",
-            "pipe:1",
-            "-stats_period",
-            "0.5",
-        ]);
         let start = win::qpc();
-        if synthetic {
-            cmd.args([
-                "-re",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000",
-                "-filter_complex",
-                &format!(
-                    "testsrc2=size={}x{}:rate={}[v]",
-                    s.height * 16 / 9,
-                    s.height,
-                    s.fps
-                ),
-            ])
-            .stdin(Stdio::null());
-        } else {
-            cmd.args([
-                "-init_hw_device",
-                "d3d11va",
-                "-thread_queue_size",
-                "256",
-                "-probesize",
-                "32",
-                "-analyzeduration",
-                "0",
-                "-f",
-                "s16le",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-i",
-                "pipe:0",
-                "-filter_complex",
-                &filter(s, dda, id),
-            ])
-            .stdin(Stdio::piped());
-        }
-        let mut child = cmd
-            .args(encoder(s))
-            .arg(format!("RustClipper-{id}-%08d.mkv"))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("Starting FFmpeg")?;
-        let job = match win::bind(&mut child) {
-            Ok(j) => j,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        let progress = Arc::new(AtomicU64::new(0));
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-        let count = progress.clone();
+        let Video { filter, format } = source(s, id)?;
+        let mut child = win::spawn(
+            recorder(s, &filter)
+                .arg(format!("RustClipper-{id}-{format}-%08d.mkv"))
+                .current_dir(&dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let finished = Arc::new(AtomicU64::new(0));
+        let count = finished.clone();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(n) = line
-                    .strip_prefix("frame=")
-                    .and_then(|s| s.trim().parse().ok())
-                {
-                    count.store(n, Relaxed);
-                }
+            for _ in BufReader::new(stdout).lines().map_while(Result::ok) {
+                count.fetch_add(1, Relaxed);
             }
         });
         thread::spawn(move || {
-            for (i, line) in BufReader::new(stderr)
-                .lines()
-                .map_while(Result::ok)
-                .enumerate()
-            {
+            let lines = BufReader::new(stderr).lines().map_while(Result::ok);
+            for (i, line) in lines.enumerate() {
                 if i < 8 {
                     log(format!("FFmpeg: {line}"))
                 }
@@ -221,49 +127,32 @@ impl Capture {
             .stdin
             .take()
             .map(|pipe| audio::spawn(pipe, start, audio.clone()));
-        log(format!(
-            "Capture started / {} / {} / {}",
-            s.screen(),
-            if synthetic {
-                "test"
-            } else if dda {
-                "desktop duplication"
-            } else {
-                "Windows Graphics Capture"
-            },
-            id
-        ));
+        log(format!("Capture started / {format} / {id}"));
         Ok(Self {
             child,
-            _job: job,
             audio,
             pump,
-            progress,
-            id,
-            seq: 0,
+            finished,
             dir,
+            id,
+            format,
+            seq: 0,
             birth: Instant::now(),
             last: Instant::now(),
-            dda,
         })
     }
     fn path(&self, n: u64) -> PathBuf {
-        self.dir.join(format!("RustClipper-{}-{n:08}.mkv", self.id))
+        let name = format!("RustClipper-{}-{}-{n:08}.mkv", self.id, self.format);
+        self.dir.join(name)
     }
-    fn collect(&mut self, s: &Settings, ring: &mut Ring) -> Result<bool> {
-        let before = self.seq;
-        while self.path(self.seq + 1).is_file() {
-            let path = self.path(self.seq);
-            let time = path
-                .metadata()?
-                .modified()?
-                .duration_since(UNIX_EPOCH)?
-                .as_millis() as u64;
-            ring.add(path, self.id, s.minutes, time)?;
+    /// Move finished pieces into the buffer.
+    fn collect(&mut self, ring: &mut Ring, minutes: u32) -> Result<()> {
+        while self.seq < self.finished.load(Relaxed) {
+            ring.add(self.path(self.seq), minutes)?;
             self.seq += 1;
             self.last = Instant::now();
         }
-        Ok(self.seq > before)
+        Ok(())
     }
     fn check(&mut self) -> Result<()> {
         if let Some(exit) = self.child.try_wait()? {
@@ -274,6 +163,9 @@ impl Capture {
         }
         if self.last.elapsed() > Duration::from_secs(10) {
             bail!("No new segment for 10 seconds")
+        }
+        if win::free(&self.dir)? < RESERVE {
+            bail!("Paused to protect the last 10 GB of disk space")
         }
         Ok(())
     }
@@ -290,21 +182,22 @@ impl Drop for Capture {
         log("Capture stopped");
     }
 }
-fn saver(cfg: Settings, shared: Shared, rx: mpsc::Receiver<PathBuf>) {
-    for job in rx {
+
+/// A pinned save and the folder its clip goes in.
+struct Job {
+    dir: PathBuf,
+    clips: PathBuf,
+}
+fn saver(ffmpeg: PathBuf, shared: Shared, jobs: mpsc::Receiver<Job>) {
+    for job in jobs {
         shared.lock().unwrap().saving = true;
-        match replay::finish(&cfg, &job) {
-            Ok((file, n)) => {
-                shared.lock().unwrap().last_save = Some(file.clone());
-                notify(
-                    &shared,
-                    true,
-                    if n == 1 {
-                        format!("Saved {}", file.file_name().unwrap().to_string_lossy())
-                    } else {
-                        format!("Saved {n} parts across video changes")
-                    },
-                );
+        match replay::export(&ffmpeg, &job.clips, &job.dir) {
+            Ok(files) => {
+                let msg = match &files[..] {
+                    [file] => format!("Saved {}", file.file_name().unwrap_or_default().display()),
+                    parts => format!("Saved {} parts across video changes", parts.len()),
+                };
+                notify(&shared, true, msg);
             }
             Err(e) => {
                 log(format!("Save error: {e:#}"));
@@ -318,199 +211,236 @@ fn saver(cfg: Settings, shared: Shared, rx: mpsc::Receiver<PathBuf>) {
         shared.lock().unwrap().saving = false;
     }
 }
-pub fn run(cfg: Settings, shared: Shared, rx: mpsc::Receiver<Action>) {
-    loop_main(cfg, shared, rx, false)
+
+struct Engine {
+    cfg: Settings,
+    shared: Shared,
+    source: Source,
+    jobs: mpsc::Sender<Job>,
+    ring: Ring,
+    session: Option<Capture>,
+    /// The length and time of a save that is waiting for its last piece.
+    wanted: Option<(Option<u32>, u64)>,
+    last_save: u64,
+    recovered: bool,
+    retry: Instant,
+    failures: u32,
+    problem: Option<String>,
 }
-fn loop_main(mut cfg: Settings, shared: Shared, rx: mpsc::Receiver<Action>, synthetic: bool) {
-    let (job_tx, job_rx) = mpsc::channel();
-    let save_cfg = cfg.clone();
-    let status = shared.clone();
-    let worker = thread::spawn(move || saver(save_cfg, status, job_rx));
-    let buffer = cfg.root.join("Buffer");
-    let jobs = cfg.root.join("Jobs");
-    let mut setup = false;
-    let mut session: Option<Capture> = None;
-    let mut ring = Ring::default();
-    let mut requested: Option<(u32, u64)> = None;
-    let mut retry = Instant::now();
-    let mut failures = 0u32;
-    let mut dda = false;
-    let mut reason = String::new();
-    let mut last_sweep = Instant::now();
-    let mut last_save = 0_u64;
+pub fn run(cfg: Settings, shared: Shared, actions: mpsc::Receiver<Action>) {
+    record(cfg, shared, actions, desktop)
+}
+fn record(cfg: Settings, shared: Shared, actions: mpsc::Receiver<Action>, source: Source) {
+    let (jobs, queue) = mpsc::channel();
+    let (ffmpeg, status) = (cfg.ffmpeg.clone(), shared.clone());
+    let worker = thread::spawn(move || saver(ffmpeg, status, queue));
+    let mut engine = Engine {
+        cfg,
+        shared,
+        source,
+        jobs,
+        ring: Ring::default(),
+        session: None,
+        wanted: None,
+        last_save: 0,
+        recovered: false,
+        retry: Instant::now(),
+        failures: 0,
+        problem: None,
+    };
     loop {
-        let mut exiting = false;
-        match rx.recv_timeout(Duration::from_millis(150)) {
-            Ok(Action::Apply(new)) => {
-                let video =
-                    cfg.height != new.height || cfg.fps != new.fps || cfg.quality != new.quality;
-                if new.minutes != cfg.minutes {
-                    ring.extend(new.minutes)
-                }
-                if let Some(c) = session.as_mut() {
-                    c.audio.mic_on.store(new.mic, Relaxed);
-                    if video || !new.active {
-                        let _ = c.collect(&cfg, &mut ring);
-                        session = None;
-                    }
-                }
-                cfg = new;
-                retry = Instant::now();
-                if video {
-                    dda = false;
-                    failures = 0;
-                }
-            }
-            Ok(Action::Save(n)) => {
-                let at = now_ms();
-                if requested.is_none() && at.saturating_sub(last_save) > 1200 {
-                    requested = Some((n, at));
-                    last_save = at;
-                }
-            }
+        let action = actions.recv_timeout(Duration::from_millis(150));
+        engine.watch();
+        match action {
+            Ok(Action::Apply(new)) => engine.apply(new),
+            Ok(Action::Save(seconds)) => engine.request(seconds),
             #[cfg(test)]
             Ok(Action::Fault) => {
-                if let Some(c) = session.as_mut() {
+                if let Some(c) = &mut engine.session {
                     let _ = c.child.kill();
                 }
             }
-            Ok(Action::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => exiting = true,
+            Ok(Action::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let now = now_ms();
-        if !setup && Instant::now() >= retry {
-            match fs::create_dir_all(&buffer).and_then(|_| fs::create_dir_all(&jobs)) {
-                Ok(()) => {
-                    if let Err(e) = replay::recover(&buffer, &mut ring, cfg.minutes) {
-                        log(format!("Recovery: {e:#}"))
-                    }
-                    for dir in replay::pending(&jobs) {
-                        let _ = job_tx.send(dir);
-                    }
-                    setup = true;
-                }
-                Err(e) => {
-                    reason = format!("Replay drive unavailable: {e}");
-                    retry = Instant::now() + Duration::from_secs(10);
-                }
-            }
-        }
-        let mut closed = false;
-        if last_sweep.elapsed() >= Duration::from_secs(2) {
-            ring.sweep(now);
-            last_sweep = Instant::now();
-            if session.is_some() && win::free(&buffer) < RESERVE {
-                session = None;
-                reason = "Paused to protect the last 10 GB of disk space".into();
-                retry = Instant::now() + Duration::from_secs(15);
-                notify(&shared, false, reason.clone());
-            }
-        }
-        if let Some(c) = session.as_mut() {
-            match c.collect(&cfg, &mut ring).and_then(|new| {
-                closed = new;
-                c.check()
-            }) {
-                Ok(()) => {
-                    if closed {
-                        reason.clear();
-                        failures = 0;
-                    }
-                }
-                Err(e) => {
-                    reason = e.to_string();
-                    log(&reason);
-                    let stalled = c.last.elapsed().as_secs() >= 10;
-                    session = None;
-                    failures += 1;
-                    if stalled || failures.is_multiple_of(2) {
-                        dda = !dda;
-                    }
-                    if failures == 2 {
-                        notify(
-                            &shared,
-                            false,
-                            "Capture interrupted. Retrying automatically.".into(),
-                        );
-                    }
-                    retry = Instant::now() + Duration::from_secs((1u64 << failures.min(4)) / 2);
-                }
-            }
-        }
-        if let Some((seconds, at)) = requested
-            && (closed || session.is_none() || now.saturating_sub(at) > 4200 || exiting)
+        engine.recover();
+        engine.pin_when_ready();
+        engine.ring.sweep(now_ms());
+        engine.start();
+        engine.publish();
+    }
+    engine.session = None;
+    engine.pin_when_ready();
+    engine.ring.sweep(u64::MAX);
+    drop(engine);
+    let _ = worker.join();
+}
+impl Engine {
+    /// Collect finished pieces and stop a capture that has failed.
+    fn watch(&mut self) {
+        let Some(c) = &mut self.session else { return };
+        match c
+            .collect(&mut self.ring, self.cfg.minutes)
+            .and_then(|()| c.check())
         {
-            match ring.pin(&jobs, seconds, at) {
-                Ok(job) => {
-                    let _ = job_tx.send(job);
-                }
-                Err(e) => notify(&shared, false, e.to_string()),
+            Ok(()) if c.seq > 0 => {
+                self.failures = 0;
+                self.problem = None;
             }
-            requested = None;
-        }
-        if exiting {
-            break;
-        }
-        if setup && cfg.active && session.is_none() && Instant::now() >= retry {
-            match Capture::start(&cfg, dda, synthetic) {
-                Ok(c) => session = Some(c),
-                Err(e) => {
-                    reason = format!("{e:#}");
-                    log(&reason);
-                    retry = Instant::now() + Duration::from_secs(10);
-                }
+            Ok(()) => {}
+            Err(e) => {
+                self.session = None;
+                self.fail(e);
             }
         }
-        let mut st = shared.lock().unwrap();
-        (st.seconds, st.bytes) = ring.stats();
-        st.mic_live = session.as_ref().is_some_and(|s| s.audio.mic.load(Relaxed));
-        st.sound = session
-            .as_ref()
-            .is_some_and(|s| s.audio.system.load(Relaxed));
-        st.phase = if !cfg.active {
-            "Paused"
-        } else if let Some(c) = &session {
-            if c.progress.load(Relaxed) > 0 {
-                "Recording"
-            } else {
-                "Starting"
-            }
-        } else {
-            "Retrying"
+    }
+    fn fail(&mut self, e: anyhow::Error) {
+        let reason = format!("{e:#}");
+        log(&reason);
+        self.failures += 1;
+        if self.failures == 3 {
+            let msg = format!("Capture interrupted, retrying automatically. {reason}");
+            notify(&self.shared, false, msg);
+        }
+        self.problem = Some(reason);
+        // Windows cuts capture off whenever a full-screen game opens or closes. Start again at once.
+        let wait = 500 * (self.failures.min(16) - 1);
+        self.retry = Instant::now() + Duration::from_millis(wait as u64);
+    }
+    fn apply(&mut self, new: Settings) {
+        let video = |s: &Settings| (s.height, s.fps, s.quality, s.root.clone());
+        if !new.active || video(&new) != video(&self.cfg) {
+            self.session = None;
+            self.failures = 0;
+            self.problem = None;
+        }
+        if let Some(c) = &self.session {
+            c.audio.mic_on.store(new.mic, Relaxed);
+        }
+        if new.minutes != self.cfg.minutes {
+            self.ring.extend(new.minutes);
+        }
+        self.cfg = new;
+        self.retry = Instant::now();
+    }
+    fn request(&mut self, seconds: Option<u32>) {
+        let at = now_ms();
+        if self.wanted.is_none() && at.saturating_sub(self.last_save) > 1200 {
+            self.wanted = Some((seconds, at));
+            self.last_save = at;
+        }
+    }
+    /// Pin a requested save once the buffer reaches the key press, or once it cannot.
+    fn pin_when_ready(&mut self) {
+        let Some((seconds, at)) = self.wanted else {
+            return;
         };
-        st.detail = if let Some(c) = &session {
-            if c.birth.elapsed().as_secs() > 3 && cfg.mic && !st.mic_live {
-                "Microphone unavailable, retrying".into()
-            } else if c.birth.elapsed().as_secs() > 3 && !st.sound {
-                "System audio unavailable, retrying".into()
-            } else if c.dda {
-                "Desktop duplication".into()
-            } else {
-                "Windows Graphics Capture".into()
+        let late = now_ms().saturating_sub(at) > 4200;
+        if self.ring.end() < at && self.session.is_some() && !late {
+            return;
+        }
+        self.wanted = None;
+        match self.ring.pin(&self.cfg.buffer(), seconds, at) {
+            Ok(dir) => self.export(dir),
+            Err(e) => notify(&self.shared, false, format!("{e:#}")),
+        }
+    }
+    fn export(&self, dir: PathBuf) {
+        let clips = self.cfg.root.clone();
+        let _ = self.jobs.send(Job { dir, clips });
+    }
+    /// Once per launch, when the clips folder is available.
+    fn recover(&mut self) {
+        if self.recovered || Instant::now() < self.retry {
+            return;
+        }
+        let dir = self.cfg.buffer();
+        match fs::create_dir_all(&dir)
+            .map_err(Into::into)
+            .and_then(|()| replay::recover(&dir, &mut self.ring, self.cfg.minutes))
+        {
+            Ok(jobs) => {
+                self.recovered = true;
+                jobs.into_iter().for_each(|job| self.export(job));
             }
-        } else if cfg.active {
-            reason.clone()
+            Err(e) => self.fail(e.context("Clips folder unavailable")),
+        }
+    }
+    fn start(&mut self) {
+        if !self.recovered
+            || !self.cfg.active
+            || self.session.is_some()
+            || Instant::now() < self.retry
+        {
+            return;
+        }
+        if !win::desktop_visible() {
+            self.problem = Some("Waiting for Windows to unlock the screen".into());
+            return;
+        }
+        match Capture::start(&self.cfg, self.source) {
+            Ok(c) => self.session = Some(c),
+            Err(e) => self.fail(e),
+        }
+    }
+    fn publish(&self) {
+        let live = |flag: fn(&AudioState) -> &AtomicBool| {
+            self.session
+                .as_ref()
+                .is_some_and(|c| flag(&c.audio).load(Relaxed))
+        };
+        let settled = self
+            .session
+            .as_ref()
+            .is_some_and(|c| c.birth.elapsed() > Duration::from_secs(3));
+        let mut st = self.shared.lock().unwrap();
+        (st.seconds, st.bytes) = self.ring.stats();
+        st.mic_live = live(|a| &a.mic);
+        st.sound = live(|a| &a.system);
+        st.phase = match &self.session {
+            _ if !self.cfg.active => Phase::Paused,
+            None => Phase::Retrying,
+            Some(c) if c.seq == 0 => Phase::Starting,
+            Some(_) => Phase::Recording,
+        };
+        st.problem = if settled && self.cfg.mic && !st.mic_live {
+            Some("Microphone unavailable, retrying".into())
+        } else if settled && !st.sound {
+            Some("System audio unavailable, retrying".into())
         } else {
-            "Unsaved video expires normally".into()
+            self.problem.clone()
         };
     }
-    drop(session);
-    ring.sweep(u64::MAX);
-    drop(job_tx);
-    let _ = worker.join();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pattern(s: &Settings, _: u64) -> Result<Video> {
+        let (w, h, fps) = (s.height * 16 / 9, s.height, s.fps);
+        Ok(Video {
+            filter: format!("testsrc2=size={w}x{h}:rate={fps}[v]"),
+            format: format!("{w}x{h}x{fps}"),
+        })
+    }
+    fn clips(dir: &Path) -> Vec<PathBuf> {
+        let mut files: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "mp4"))
+            .collect();
+        files.sort();
+        files
+    }
     #[test]
     #[ignore = "requires an NVIDIA GPU and ffmpeg"]
     fn simulated_replay() {
         let cfg = Settings {
             active: true,
-            root: std::env::temp_dir().join(format!("RustClipper-test-{}", now_ms())),
+            mic: false,
+            root: env::temp_dir().join(format!("RustClipper-test-{}", now_ms())),
             height: 1080,
-            ffmpeg: std::env::var("RUSTCLIPPER_FFMPEG").unwrap().into(),
+            ffmpeg: env::var("RUSTCLIPPER_FFMPEG").unwrap().into(),
             ..Default::default()
         };
         let probe = cfg.ffmpeg.with_file_name("ffprobe.exe");
@@ -518,34 +448,26 @@ mod tests {
         let st = Shared::default();
         let shared = st.clone();
         let mut new = cfg.clone();
-        let handle = thread::spawn(move || loop_main(cfg, shared, rx, true));
-        let wait = |ok: fn(&Status) -> bool| {
+        let handle = thread::spawn(move || record(cfg, shared, rx, pattern));
+        let wait = |ok: &dyn Fn(&Status) -> bool| {
             for _ in 0..200 {
                 if ok(&st.lock().unwrap()) {
                     return;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            panic!("Timeout: {}", st.lock().unwrap().detail)
+            panic!("Timeout: {:?}", st.lock().unwrap().problem)
         };
-        wait(|s| s.seconds >= 6);
-        new.mic = false;
+        let saved = |s: &Status| s.notice.as_ref().is_some_and(|(ok, _)| *ok);
+        wait(&|s| s.seconds >= 6);
         new.minutes = 5;
         tx.send(Action::Apply(new.clone())).unwrap();
-        tx.send(Action::Save(4)).unwrap();
-        wait(|s| s.last_save.is_some());
-        let clip = st.lock().unwrap().last_save.clone().unwrap();
-        let media = win::command(&probe)
-            .args([
-                "-v",
-                "error",
-                "-count_packets",
-                "-show_entries",
-                "stream=codec_name,nb_read_packets",
-                "-of",
-                "json",
-            ])
-            .arg(&clip)
+        tx.send(Action::Save(Some(4))).unwrap();
+        wait(&saved);
+        let media = Command::new(&probe)
+            .args(["-v", "error", "-count_packets", "-of", "json"])
+            .args(["-show_entries", "stream=codec_name,nb_read_packets"])
+            .arg(&clips(&new.root)[0])
             .output()
             .unwrap();
         let info: serde_json::Value = serde_json::from_slice(&media.stdout).unwrap();
@@ -554,31 +476,30 @@ mod tests {
         assert_eq!(info["streams"][0]["nb_read_packets"], "240");
         assert_eq!(info["streams"][1]["codec_name"], "aac");
         tx.send(Action::Fault).unwrap();
-        wait(|s| s.phase == "Retrying");
-        wait(|s| s.phase == "Recording" && s.seconds >= 10);
+        wait(&|s| s.phase == Phase::Starting);
+        wait(&|s| s.phase == Phase::Recording && s.seconds >= 10);
         new.fps = 30;
         tx.send(Action::Apply(new.clone())).unwrap();
-        wait(|s| s.seconds >= 14);
+        wait(&|s| s.seconds >= 14);
+        // Moving to another folder keeps the footage already buffered in the first one.
+        let first = new.root.clone();
+        new.root = first.join("moved");
+        tx.send(Action::Apply(new.clone())).unwrap();
+        wait(&|s| s.phase == Phase::Recording && s.seconds >= 18);
         new.active = false;
         tx.send(Action::Apply(new.clone())).unwrap();
-        wait(|s| s.phase == "Paused" && s.seconds >= 14);
-        st.lock().unwrap().last_save = None;
-        tx.send(Action::Save(0)).unwrap();
-        wait(|s| s.last_save.is_some());
+        wait(&|s| s.phase == Phase::Paused && s.seconds >= 18);
+        st.lock().unwrap().notice = None;
+        tx.send(Action::Save(None)).unwrap();
+        wait(&saved);
         tx.send(Action::Quit).unwrap();
         handle.join().unwrap();
-        let count = fs::read_dir(new.clips()).unwrap().count();
-        assert!(count >= 4, "Expected parts from 3 sessions");
-        assert_eq!(fs::read_dir(new.root.join("Buffer")).unwrap().count(), 0);
-        assert_eq!(fs::read_dir(new.root.join("Jobs")).unwrap().count(), 0);
-        println!(
-            "Retained original segments, exported {count} files, recovered from encoder fault."
-        );
-        for f in fs::read_dir(new.clips()).unwrap().flatten() {
-            fs::remove_file(f.path()).unwrap()
+        assert_eq!(clips(&first).len(), 1);
+        // Four captures ran. Only the change from 60 to 30 fps needs a second file.
+        assert_eq!(clips(&new.root).len(), 2);
+        for root in [&first, &new.root] {
+            assert_eq!(fs::read_dir(root.join(".rustclipper")).unwrap().count(), 0);
         }
-        for d in ["Clips", "Buffer", "Jobs", ""] {
-            fs::remove_dir(new.root.join(d)).unwrap()
-        }
+        fs::remove_dir_all(first).unwrap();
     }
 }
