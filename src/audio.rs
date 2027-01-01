@@ -6,10 +6,7 @@ use std::{
     ptr::null_mut,
     sync::{
         Arc,
-        atomic::{
-            AtomicBool,
-            Ordering::{Relaxed, Release},
-        },
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -48,10 +45,8 @@ fn endpoint(mic: bool) -> Result<(IMMDevice, String)> {
     unsafe {
         let devs: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = devs.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole)?;
-        let key = dev.GetId()?;
-        let id = key.to_string();
-        CoTaskMemFree(Some(key.0.cast()));
-        Ok((dev, id?))
+        let id = win::take_string(dev.GetId()?)?;
+        Ok((dev, id))
     }
 }
 impl Input {
@@ -85,7 +80,8 @@ impl Input {
         }
     }
     // Position both devices on the same Windows performance-counter timeline.
-    fn read(&mut self) -> Result<()> {
+    // Skip sound from before `mixed`. Its slot in the ring already belongs to the future.
+    fn read(&mut self, mixed: u64) -> Result<()> {
         unsafe {
             for _ in 0..64 {
                 if self.capture.GetNextPacketSize()? == 0 {
@@ -115,7 +111,7 @@ impl Input {
                     None
                 };
                 let offset = base as usize % SIZE;
-                for j in 0..frames {
+                for j in (mixed.saturating_sub(base) as usize)..frames {
                     let pos = ((offset + j) % SIZE) * 2;
                     self.data[pos] = samples.map_or(0, |s| s[j * 2]);
                     self.data[pos + 1] = samples.map_or(0, |s| s[j * 2 + 1]);
@@ -155,6 +151,8 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
     let mut last_warning = [None, None];
     let mut gain = 1.0_f32;
     while state.active.load(Relaxed) {
+        // Set the goal before reading. Opening a slow device must not skip sound still waiting in the other.
+        let target = sample_pos(win::qpc()).saturating_sub(7200);
         let mic = state.mic_on.load(Relaxed);
         let refresh_now = Instant::now() >= poll || mic != was_mic;
         if refresh_now {
@@ -164,7 +162,7 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
         for (i, s) in sources.iter_mut().enumerate() {
             if i == 1 && !mic {
                 *s = None;
-                state.mic.store(false, Release);
+                state.mic.store(false, Relaxed);
                 continue;
             }
             let result = (|| -> Result<()> {
@@ -172,7 +170,7 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
                     refresh(s, i == 1)?
                 }
                 if let Some(src) = s {
-                    src.read()?;
+                    src.read(pos)?;
                 }
                 Ok(())
             })();
@@ -186,9 +184,8 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
                 }
                 *s = None;
             }
-            (if i == 1 { &state.mic } else { &state.system }).store(s.is_some(), Release);
+            (if i == 1 { &state.mic } else { &state.system }).store(s.is_some(), Relaxed);
         }
-        let target = sample_pos(win::qpc()).saturating_sub(7200);
         if target.saturating_sub(pos) > RATE as u64 * 5 {
             anyhow::bail!("Audio fell behind real time")
         }
@@ -211,17 +208,15 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
     Ok(())
 }
 pub fn spawn(pipe: ChildStdin, start: u64, state: Arc<AudioState>) -> thread::JoinHandle<()> {
-    thread::spawn(move || unsafe {
-        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if com.is_err() {
-            log("Could not initialize audio COM");
-            return;
-        }
-        if let Err(e) = feed(pipe, &state, start)
+    thread::spawn(move || {
+        let run = || {
+            let _com = win::Com::new(COINIT_MULTITHREADED)?;
+            feed(pipe, &state, start)
+        };
+        if let Err(e) = run()
             && state.active.load(Relaxed)
         {
             log(format!("Audio stopped: {e:#}"))
         }
-        CoUninitialize();
     })
 }

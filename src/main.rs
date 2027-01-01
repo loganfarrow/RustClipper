@@ -7,7 +7,7 @@ mod replay;
 mod ui;
 mod win;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -26,6 +26,7 @@ struct Settings {
     height: u32,
     fps: u32,
     quality: u32,
+    /// Clips land here. The rolling buffer lives in a subfolder.
     root: PathBuf,
     ffmpeg: PathBuf,
 }
@@ -38,7 +39,7 @@ impl Default for Settings {
             height: 2160,
             fps: 60,
             quality: 25,
-            root: PathBuf::from(r"D:\RustClipper"),
+            root: win::videos().unwrap_or_default().join("RustClipper"),
             ffmpeg: env::current_exe()
                 .unwrap_or_default()
                 .with_file_name("ffmpeg.exe"),
@@ -72,8 +73,9 @@ impl Settings {
         fs::rename(tmp, Self::file())?;
         Ok(())
     }
-    fn clips(&self) -> PathBuf {
-        self.root.join("Clips")
+    /// Rolling video pieces and unfinished saves. Everything in here belongs to RustClipper.
+    fn buffer(&self) -> PathBuf {
+        self.root.join(".rustclipper")
     }
     fn screen(&self) -> String {
         format!("{}p  /  {} fps", self.height, self.fps)
@@ -104,15 +106,23 @@ fn log(s: impl AsRef<str>) {
         let _ = writeln!(f, "{}  {}", win::stamp(), s.as_ref());
     }
 }
+/// The tray shows these names as they are written here.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Starting,
+    Recording,
+    Retrying,
+    Paused,
+}
 #[derive(Default, Clone)]
 struct Status {
-    phase: &'static str,
-    detail: String,
+    phase: Phase,
+    problem: Option<String>,
     seconds: u32,
     bytes: u64,
     mic_live: bool,
     sound: bool,
-    last_save: Option<PathBuf>,
     notice: Option<(bool, String)>,
     saving: bool,
 }
@@ -123,50 +133,30 @@ fn notify(shared: &Shared, ok: bool, msg: String) {
 }
 enum Action {
     Apply(Settings),
-    Save(u32),
+    /// Save this many seconds, or everything still buffered.
+    Save(Option<u32>),
     Quit,
     #[cfg(test)]
     Fault,
 }
 fn run() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let arg = args.first().map(String::as_str).unwrap_or("");
     fs::create_dir_all(state_dir())?;
     unsafe {
-        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
-            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        );
+        use windows::Win32::UI::HiDpi::*;
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let Some(_guard) = win::instance()? else {
-        ui::signal(arg);
+        ui::open_running();
         return Ok(());
     };
-    if matches!(arg, "--quit" | "--pause" | "--save") {
-        return Ok(());
-    }
-    let mut settings = Settings::load().context("Loading RustClipper settings")?;
-    if arg == "--start" {
-        settings.active = true;
-        settings.save()?;
-    }
-    let status = Arc::new(Mutex::new(Status {
-        phase: if settings.active {
-            "Starting"
-        } else {
-            "Paused"
-        },
-        ..Default::default()
-    }));
+    let settings = Settings::load().context("Loading RustClipper settings")?;
+    let status = Shared::default();
     let (tx, rx) = mpsc::channel();
-    let engine_settings = settings.clone();
-    let shared = status.clone();
-    let worker = std::thread::spawn(move || engine::run(engine_settings, shared, rx));
-    let res = ui::run(
-        settings,
-        status,
-        tx.clone(),
-        arg.is_empty() || arg == "--settings",
-    );
+    let (cfg, shared) = (settings.clone(), status.clone());
+    let worker = std::thread::spawn(move || engine::run(cfg, shared, rx));
+    // Open the menu unless Windows started the app at sign-in.
+    let show = env::args().nth(1).as_deref() != Some("--startup");
+    let res = ui::run(settings, status, tx.clone(), show);
     let _ = tx.send(Action::Quit);
     let _ = worker.join();
     res
