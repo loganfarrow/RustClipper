@@ -1,6 +1,6 @@
 [package]
 name = "RustClipper"
-description = "A Windows tray recorder with a rolling AV1 replay buffer"
+description = "A Windows and Linux tray recorder with a rolling AV1 replay buffer"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # Typed COM clients for Windows audio.
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
 features = [
     "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming",
@@ -23,7 +23,7 @@ features = [
 ]
 
 # Small Win32 calls for the tray, job objects and user preferences.
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61.2"
 features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
@@ -34,6 +34,20 @@ features = [
     "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
 ]
+
+# Everything below speaks a socket protocol, so no -dev packages are needed.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+futures-util = { version = "0.3", default-features = false }
+# Desktop audio and microphone, on PulseAudio or PipeWire.
+pulseaudio = "0.3.2"
+# Monitor layout and shortcuts on X11.
+x11rb = { version = "0.14", features = ["randr"] }
+# Screen sharing permission and shortcuts on Wayland.
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "global_shortcuts", "screencast"] }
+# Tray icon and notifications.
+ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
+zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
 
 [profile.release]
 strip = true

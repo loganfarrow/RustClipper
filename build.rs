@@ -1,6 +1,9 @@
 use std::{env, io, path::PathBuf, process::Command};
 
 fn main() -> io::Result<()> {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return Ok(());
+    }
     println!("cargo:rerun-if-changed=assets/RustClipper.ico");
     let mut resources = winresource::WindowsResource::new();
     resources

@@ -1,10 +1,15 @@
+//! Windows process lifetime, disk space and desktop integration.
+pub mod audio;
+pub mod capture;
+pub mod ui;
+
 use anyhow::{Result, bail};
 use std::{
     ffi::OsStr,
     io,
     mem::{size_of, zeroed},
     os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command},
     ptr::{null, null_mut},
 };
@@ -12,8 +17,31 @@ use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::GetDiskFreeSpaceExW,
     System::{JobObjects::*, Performance::*, SystemInformation::GetLocalTime, Threading::*},
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
+    UI::{HiDpi::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
 };
+pub fn init() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+pub fn state_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("RustClipper")
+}
+pub fn config_dir() -> PathBuf {
+    state_dir()
+}
+pub fn default_root() -> PathBuf {
+    PathBuf::from(r"D:\RustClipper")
+}
+pub fn default_ffmpeg() -> PathBuf {
+    std::env::current_exe()
+        .unwrap_or_default()
+        .with_file_name("ffmpeg.exe")
+}
+/// Access is inherited from the parent. build.ps1 restricts the replay folder.
+pub fn private_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)
+}
 pub fn wide(v: impl AsRef<OsStr>) -> Vec<u16> {
     v.as_ref().encode_wide().chain(Some(0)).collect()
 }
@@ -101,7 +129,8 @@ pub fn bind(p: &mut Child) -> Result<Handle> {
         Ok(guard)
     }
 }
-pub fn qpc() -> u64 {
+/// Monotonic clock in 100 ns units, shared with WASAPI timestamps.
+pub fn ticks() -> u64 {
     static F: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     unsafe {
         let freq = *F.get_or_init(|| {

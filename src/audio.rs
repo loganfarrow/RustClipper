@@ -1,25 +1,33 @@
-use crate::{log, win};
-use anyhow::{Context, Result};
+//! Mixes desktop audio and the microphone into one continuous stream for FFmpeg.
+use crate::{
+    log,
+    os::{
+        self,
+        audio::{Host, Input},
+    },
+};
+use anyhow::{Result, bail};
 use std::{
     io::Write,
     process::ChildStdin,
-    ptr::null_mut,
     sync::{
         Arc,
         atomic::{
             AtomicBool,
             Ordering::{Relaxed, Release},
         },
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::{Media::Audio::*, System::Com::*};
 
-const RATE: usize = 48000;
+pub const RATE: usize = 48000;
 const BLOCK: usize = 480;
 const SIZE: usize = RATE * 2;
-fn sample_pos(ticks: u64) -> u64 {
+/// Blocks kept while FFmpeg is busy starting the GPU. 30 seconds.
+const BACKLOG: usize = 30 * RATE / BLOCK;
+pub fn sample_pos(ticks: u64) -> u64 {
     ((ticks as u128 * RATE as u128) / 10_000_000) as u64
 }
 
@@ -30,101 +38,34 @@ pub struct AudioState {
     pub mic: AtomicBool,
     pub mic_on: AtomicBool,
 }
-struct Input {
-    client: IAudioClient,
-    capture: IAudioCaptureClient,
-    id: String,
+/// Two seconds of one device, positioned on the shared monotonic timeline.
+pub struct Track {
     data: Vec<i16>,
     next: Option<u64>,
+    slack: u64,
 }
-impl Drop for Input {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.client.Stop();
+impl Track {
+    /// `slack` is how far a packet's measured position may drift before it is moved.
+    pub fn new(slack: u64) -> Self {
+        Self {
+            data: vec![0; SIZE * 2],
+            next: None,
+            slack,
         }
     }
-}
-fn endpoint(mic: bool) -> Result<(IMMDevice, String)> {
-    unsafe {
-        let devs: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let dev = devs.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole)?;
-        let key = dev.GetId()?;
-        let id = key.to_string();
-        CoTaskMemFree(Some(key.0.cast()));
-        Ok((dev, id?))
-    }
-}
-impl Input {
-    fn new(device: IMMDevice, id: String, mic: bool) -> Result<Self> {
-        unsafe {
-            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
-            let format = WAVEFORMATEX {
-                wFormatTag: 1,
-                nChannels: 2,
-                nSamplesPerSec: RATE as u32,
-                nAvgBytesPerSec: RATE as u32 * 4,
-                nBlockAlign: 4,
-                wBitsPerSample: 16,
-                cbSize: 0,
-            };
-            let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-                | if mic { 0 } else { AUDCLNT_STREAMFLAGS_LOOPBACK };
-            client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 3_000_000, 0, &format, None)
-                .context("Opening shared WASAPI stream")?;
-            let capture = client.GetService::<IAudioCaptureClient>()?;
-            client.Start()?;
-            Ok(Self {
-                client,
-                capture,
-                id,
-                data: vec![0; SIZE * 2],
-                next: None,
-            })
+    /// Store interleaved stereo samples, or silence, captured at `measured`.
+    pub fn put(&mut self, measured: u64, frames: usize, samples: Option<&[i16]>) {
+        let base = self
+            .next
+            .filter(|&next| next.abs_diff(measured) < self.slack)
+            .unwrap_or(measured);
+        let offset = base as usize % SIZE;
+        for j in 0..frames {
+            let pos = ((offset + j) % SIZE) * 2;
+            self.data[pos] = samples.map_or(0, |s| s[j * 2]);
+            self.data[pos + 1] = samples.map_or(0, |s| s[j * 2 + 1]);
         }
-    }
-    // Position both devices on the same Windows performance-counter timeline.
-    fn read(&mut self) -> Result<()> {
-        unsafe {
-            for _ in 0..64 {
-                if self.capture.GetNextPacketSize()? == 0 {
-                    break;
-                }
-                let (mut buf, mut n, mut flags, mut t) = (null_mut(), 0, 0, 0);
-                self.capture
-                    .GetBuffer(&mut buf, &mut n, &mut flags, None, Some(&mut t))?;
-                let frames = n as usize;
-                let current = win::qpc();
-                let measured = if t == 0
-                    || t.abs_diff(current) > 10_000_000
-                    || flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 != 0
-                {
-                    sample_pos(current).saturating_sub(n as u64)
-                } else {
-                    sample_pos(t)
-                };
-                let base = self
-                    .next
-                    .filter(|&next| next.abs_diff(measured) < 240)
-                    .unwrap_or(measured);
-                let samples = if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 == 0 && !buf.is_null()
-                {
-                    Some(std::slice::from_raw_parts(buf.cast::<i16>(), frames * 2))
-                } else {
-                    None
-                };
-                let offset = base as usize % SIZE;
-                for j in 0..frames {
-                    let pos = ((offset + j) % SIZE) * 2;
-                    self.data[pos] = samples.map_or(0, |s| s[j * 2]);
-                    self.data[pos + 1] = samples.map_or(0, |s| s[j * 2 + 1]);
-                }
-                self.next = Some(base + n as u64);
-                self.capture.ReleaseBuffer(n)?;
-            }
-        }
-        Ok(())
+        self.next = Some(base + frames as u64);
     }
     fn mix(&mut self, pos: u64, out: &mut [i32]) {
         let offset = (pos as usize % SIZE) * 2;
@@ -135,19 +76,8 @@ impl Input {
         }
     }
 }
-fn refresh(input: &mut Option<Input>, mic: bool) -> Result<()> {
-    let (device, id) = endpoint(mic)?;
-    if input.as_ref().is_none_or(|x| x.id != id) {
-        *input = Some(Input::new(device, id, mic)?);
-        log(if mic {
-            "Microphone connected"
-        } else {
-            "Desktop audio connected"
-        });
-    }
-    Ok(())
-}
-fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
+fn feed(pipe: mpsc::SyncSender<Vec<u8>>, state: &AudioState, start: u64) -> Result<()> {
+    let mut host = Host::new()?;
     let mut sources: [Option<Input>; 2] = [None, None];
     let mut pos = sample_pos(start);
     let mut poll = Instant::now();
@@ -168,8 +98,12 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
                 continue;
             }
             let result = (|| -> Result<()> {
-                if refresh_now {
-                    refresh(s, i == 1)?
+                if refresh_now && host.refresh(s, i == 1)? {
+                    log(if i == 1 {
+                        "Microphone connected"
+                    } else {
+                        "Desktop audio connected"
+                    });
                 }
                 if let Some(src) = s {
                     src.read()?;
@@ -188,40 +122,62 @@ fn feed(mut pipe: ChildStdin, state: &AudioState, start: u64) -> Result<()> {
             }
             (if i == 1 { &state.mic } else { &state.system }).store(s.is_some(), Release);
         }
-        let target = sample_pos(win::qpc()).saturating_sub(7200);
+        let target = sample_pos(os::ticks()).saturating_sub(os::audio::LAG);
         if target.saturating_sub(pos) > RATE as u64 * 5 {
-            anyhow::bail!("Audio fell behind real time")
+            bail!("Audio fell behind real time")
         }
         while pos + BLOCK as u64 <= target {
             let mut mix = [0_i32; BLOCK * 2];
             for s in sources.iter_mut().flatten() {
-                s.mix(pos, &mut mix);
+                s.track.mix(pos, &mut mix);
             }
             let peak = mix.iter().map(|s| s.abs()).max().unwrap_or(0).max(1) as f32;
             gain = (gain + 0.01).min(1.0).min(32000.0 / peak);
-            let mut bytes = [0_u8; BLOCK * 4];
+            let mut bytes = vec![0_u8; BLOCK * 4];
             for (chunk, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(mix) {
                 chunk.copy_from_slice(&((sample as f32 * gain) as i16).to_le_bytes());
             }
-            pipe.write_all(&bytes)?;
+            match pipe.try_send(bytes) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => bail!("FFmpeg fell behind real time"),
+                Err(mpsc::TrySendError::Disconnected(_)) => bail!("FFmpeg closed its audio input"),
+            }
             pos += BLOCK as u64;
         }
         thread::sleep(Duration::from_millis(5));
     }
     Ok(())
 }
-pub fn spawn(pipe: ChildStdin, start: u64, state: Arc<AudioState>) -> thread::JoinHandle<()> {
-    thread::spawn(move || unsafe {
-        let com = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if com.is_err() {
-            log("Could not initialize audio COM");
-            return;
-        }
-        if let Err(e) = feed(pipe, &state, start)
+pub fn spawn(mut pipe: ChildStdin, start: u64, state: Arc<AudioState>) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // Write from a second thread, so a busy FFmpeg cannot stop the devices from being read.
+        // It ends with either side: when this loop stops or when FFmpeg closes the pipe.
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(BACKLOG);
+        thread::spawn(move || rx.iter().try_for_each(|b| pipe.write_all(&b)));
+        if let Err(e) = feed(tx, &state, start)
             && state.active.load(Relaxed)
         {
             log(format!("Audio stopped: {e:#}"))
         }
-        CoUninitialize();
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn jitter_stays_contiguous_and_real_gaps_stay_silent() {
+        let mut t = Track::new(100);
+        t.put(1000, 2, Some(&[1, 1, 2, 2]));
+        t.put(1050, 1, Some(&[3, 3])); // Late by 48 frames, still the next sample.
+        t.put(1200, 1, Some(&[4, 4])); // The device really was silent in between.
+        let mut out = [0; 8];
+        t.mix(1000, &mut out);
+        assert_eq!(out, [1, 1, 2, 2, 3, 3, 0, 0]);
+        let mut out = [0; 2];
+        t.mix(1200, &mut out);
+        assert_eq!(out, [4, 4]);
+        t.mix(1200, &mut out);
+        assert_eq!(out, [4, 4], "Samples are consumed once");
+    }
 }

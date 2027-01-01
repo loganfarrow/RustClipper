@@ -5,7 +5,17 @@ mod audio;
 mod engine;
 mod replay;
 mod ui;
-mod win;
+
+// Each system folder provides the same small interface: process and disk helpers here,
+// plus audio::{Host, Input}, capture::{Screen, Source} and ui::{run, signal}.
+#[cfg(target_os = "linux")]
+#[path = "linux/mod.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "windows/mod.rs"]
+mod os;
+#[cfg(not(any(windows, target_os = "linux")))]
+compile_error!("RustClipper supports Windows and Linux");
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -38,16 +48,14 @@ impl Default for Settings {
             height: 2160,
             fps: 60,
             quality: 25,
-            root: PathBuf::from(r"D:\RustClipper"),
-            ffmpeg: env::current_exe()
-                .unwrap_or_default()
-                .with_file_name("ffmpeg.exe"),
+            root: os::default_root(),
+            ffmpeg: os::default_ffmpeg(),
         }
     }
 }
 impl Settings {
     fn file() -> PathBuf {
-        state_dir().join("settings.json")
+        os::config_dir().join("settings.json")
     }
     fn load() -> Result<Self> {
         let s: Self = if Self::file().exists() {
@@ -81,9 +89,7 @@ impl Settings {
 }
 fn state_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        PathBuf::from(env::var_os("LOCALAPPDATA").unwrap_or_default()).join("RustClipper")
-    })
+    DIR.get_or_init(os::state_dir)
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -101,7 +107,7 @@ fn log(s: impl AsRef<str>) {
         let _ = fs::rename(&path, path.with_extension("old"));
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{}  {}", win::stamp(), s.as_ref());
+        let _ = writeln!(f, "{}  {}", os::stamp(), s.as_ref());
     }
 }
 #[derive(Default, Clone)]
@@ -131,19 +137,16 @@ enum Action {
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let arg = args.first().map(String::as_str).unwrap_or("");
-    fs::create_dir_all(state_dir())?;
-    unsafe {
-        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
-            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        );
-    }
-    let Some(_guard) = win::instance()? else {
-        ui::signal(arg);
+    os::private_dir(state_dir())?;
+    os::private_dir(&os::config_dir())?;
+    let Some(_guard) = os::instance()? else {
+        os::ui::signal(arg);
         return Ok(());
     };
     if matches!(arg, "--quit" | "--pause" | "--save") {
         return Ok(());
     }
+    os::init();
     let mut settings = Settings::load().context("Loading RustClipper settings")?;
     if arg == "--start" {
         settings.active = true;
@@ -161,7 +164,7 @@ fn run() -> Result<()> {
     let engine_settings = settings.clone();
     let shared = status.clone();
     let worker = std::thread::spawn(move || engine::run(engine_settings, shared, rx));
-    let res = ui::run(
+    let res = os::ui::run(
         settings,
         status,
         tx.clone(),
@@ -175,6 +178,6 @@ fn main() {
     std::panic::set_hook(Box::new(|p| log(format!("Error: {p}"))));
     if let Err(e) = run() {
         log(format!("{e:#}"));
-        win::error(&format!("{e:#}"));
+        os::error(&format!("{e:#}"));
     }
 }

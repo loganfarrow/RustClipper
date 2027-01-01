@@ -74,10 +74,10 @@ impl Ring {
         let bytes: u64 = selected.iter().map(|x| x.bytes).sum();
         fs::create_dir_all(dir)?;
         ensure!(
-            win::free(dir) > RESERVE + bytes,
+            os::free(dir) > RESERVE + bytes,
             "Saving would use the last 10 GB"
         );
-        let id = win::stamp();
+        let id = os::stamp();
         let making = dir.join(format!("building-{id}"));
         let ready = dir.join(format!("save-{id}"));
         ensure!(!ready.exists(), "Already saving this moment");
@@ -93,7 +93,7 @@ impl Ring {
                 let name = format!("clip-{i:06}.mkv");
                 let path = making.join(&name);
                 fs::hard_link(&c.path, &path)
-                    .context("Could not pin buffer on D: (requires NTFS)")?;
+                    .context("Could not pin buffer (the replay drive must support hard links)")?;
                 parts.last_mut().unwrap().push(name);
             }
             let mut file = fs::File::create(making.join("parts.json"))?;
@@ -229,12 +229,12 @@ pub fn finish(cfg: &Settings, job: &Path) -> Result<(PathBuf, usize)> {
             list.push_str(&format!("file '{file}'\nduration {STEP}.000000\n"));
         }
         ensure!(
-            total > 0 && win::free(job) > RESERVE + total,
+            total > 0 && os::free(job) > RESERVE + total,
             "Insufficient disk space for clip"
         );
         fs::write(job.join("concat.txt"), list)?;
         let tmp = job.join(format!("video-{i}.partial"));
-        let mut child = win::command(&cfg.ffmpeg)
+        let mut child = os::command(&cfg.ffmpeg)
             .current_dir(job)
             .args([
                 "-nostdin",
@@ -264,7 +264,7 @@ pub fn finish(cfg: &Settings, job: &Path) -> Result<(PathBuf, usize)> {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
-        let _job = match win::bind(&mut child) {
+        let _job = match os::bind(&mut child) {
             Ok(j) => j,
             Err(e) => {
                 let _ = child.kill();

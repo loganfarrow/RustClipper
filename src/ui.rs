@@ -1,143 +1,81 @@
-use crate::{win::wide, *};
-use std::{
-    mem::size_of,
-    ptr::{null, null_mut},
-};
-use windows_sys::Win32::{
-    Foundation::*,
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
-};
-const CLASS: &str = "RustClipper.Tray.v1";
-const TRAY: u32 = WM_APP + 21;
-const CONTROL: u32 = WM_APP + 22;
-const OPEN: usize = 1;
-const SAVE: usize = 2;
-const PAUSE: usize = 3;
-const QUIT: usize = 4;
-const MIC: usize = 5;
-const CLIPS: usize = 7;
-const ALL: usize = 8;
-const LOG: usize = 9;
-const PAUSE_ONLY: usize = 10;
-const RESUME: usize = 11;
+//! Controls shared by every system: what the menu says and what each choice does.
+use super::*;
+
+pub const OPEN: usize = 1;
+pub const SAVE: usize = 2;
+pub const PAUSE: usize = 3;
+pub const QUIT: usize = 4;
+pub const MIC: usize = 5;
+pub const CLIPS: usize = 7;
+pub const ALL: usize = 8;
+pub const LOG: usize = 9;
+pub const PAUSE_ONLY: usize = 10;
+pub const RESUME: usize = 11;
 const MINUTES: &[u32] = &[1, 2, 5, 10, 15, 20, 30, 60];
 const SIZES: &[u32] = &[1080, 1440, 2160];
 const QUALITY: &[u32] = &[30, 25, 21];
 const RATE: &[u32] = &[30, 60];
 const SAVE_RECENT: &[u32] = &[30, 60, 120, 300, 600];
-pub fn signal(arg: &str) {
-    let cmd = match arg {
+/// Recording, paused, needs attention.
+pub const COLORS: [[u8; 3]; 3] = [[83, 238, 175], [186, 196, 210], [255, 180, 73]];
+
+pub fn command(arg: &str) -> usize {
+    match arg {
         "--save" => SAVE,
         "--pause" => PAUSE_ONLY,
         "--start" => RESUME,
         "--quit" => QUIT,
         _ => OPEN,
-    };
-    unsafe {
-        let h = FindWindowW(wide(CLASS).as_ptr(), null());
-        if !h.is_null() {
-            PostMessageW(h, CONTROL, cmd, 0);
-        }
     }
 }
 
-// Use a real top-level hidden window so the icon can return after an Explorer restart.
-unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
-        TRAY if matches!(l as u32, WM_RBUTTONUP | WM_LBUTTONUP) => {
-            PostMessageW(hwnd, CONTROL, OPEN, 0);
-            0
-        }
-        WM_HOTKEY => {
-            PostMessageW(hwnd, CONTROL, w, 0);
-            0
-        }
-        WM_CLOSE => {
-            PostMessageW(hwnd, CONTROL, QUIT, 0);
-            0
-        }
-        WM_ENDSESSION if w != 0 => {
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, w, l),
+/// One menu row. `hint` is the short value or shortcut shown beside the label.
+#[derive(Debug, PartialEq)]
+pub enum Row {
+    Note(String),
+    Line,
+    Item {
+        id: usize,
+        label: String,
+        hint: String,
+    },
+    /// Options use consecutive ids starting at `base`.
+    Choices {
+        base: usize,
+        label: String,
+        hint: String,
+        current: Option<usize>,
+        options: Vec<String>,
+    },
+    Group {
+        label: String,
+        rows: Vec<Row>,
+    },
+}
+fn item(id: usize, label: impl Into<String>, hint: impl Into<String>) -> Row {
+    Row::Item {
+        id,
+        label: label.into(),
+        hint: hint.into(),
     }
-}
-fn put<const N: usize>(buf: &mut [u16; N], s: &str) {
-    buf.fill(0);
-    for (d, ch) in buf.iter_mut().take(N - 1).zip(s.encode_utf16()) {
-        *d = ch
-    }
-}
-fn icon(rgb: [u8; 3]) -> HICON {
-    let mut pixels = [0u8; 32 * 32 * 4];
-    let mut mask = [0xffu8; 32 * 4];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let dx = x as f64 - 15.5;
-            let dy = y as f64 - 15.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            if r > 15.5 {
-                continue;
-            }
-            let [red, green, blue] = if r < 5.5
-                || (9.0..=12.2).contains(&r) && !(dx < 0.0 && dy < 0.0 && dy > dx * 0.85)
-                || ((5..=12).contains(&x) && (5..=11).contains(&y) && x + y <= 17)
-            {
-                rgb
-            } else {
-                [22, 28, 37]
-            };
-            mask[4 * y + x / 8] &= !(1u8 << (7 - x % 8));
-            let n = (y * 32 + x) * 4;
-            pixels[n..n + 4].copy_from_slice(&[blue, green, red, 255]);
-        }
-    }
-    unsafe { CreateIcon(null_mut(), 32, 32, 1, 32, mask.as_ptr(), pixels.as_ptr()) }
-}
-struct Tray {
-    h: HWND,
-    cfg: Settings,
-    shared: Shared,
-    tx: mpsc::Sender<Action>,
-    icons: [HICON; 3],
-    tooltip: String,
-    save_hotkey: bool,
-    menu_hotkey: bool,
-    added: bool,
-}
-fn text(m: HMENU, cmd: usize, s: &str, flags: u32) {
-    unsafe {
-        AppendMenuW(m, flags, cmd, wide(s).as_ptr());
-    }
-}
-fn item(m: HMENU, cmd: usize, s: &str) {
-    text(m, cmd, s, MF_STRING)
-}
-fn divider(m: HMENU) {
-    text(m, 0, "", MF_SEPARATOR)
 }
 fn choices(
-    m: HMENU,
-    title: &str,
     base: usize,
+    label: &str,
+    hint: String,
     opts: &[u32],
     current: u32,
     display: impl Fn(u32) -> String,
-) {
-    let child = unsafe { CreatePopupMenu() };
-    for (i, &v) in opts.iter().enumerate() {
-        text(
-            child,
-            base + i,
-            &display(v),
-            if current == v { MF_CHECKED } else { 0 },
-        )
+) -> Row {
+    Row::Choices {
+        base,
+        label: label.into(),
+        hint,
+        current: opts.iter().position(|&v| v == current),
+        options: opts.iter().map(|&v| display(v)).collect(),
     }
-    text(m, child as usize, title, MF_POPUP);
 }
-fn clock(seconds: u32) -> String {
+pub fn clock(seconds: u32) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 fn mic(s: &Settings, st: &Status) -> &'static str {
@@ -151,191 +89,160 @@ fn mic(s: &Settings, st: &Status) -> &'static str {
         "Connecting"
     }
 }
-impl Tray {
-    fn data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.h,
-            uID: 1,
-            ..Default::default()
-        }
+/// Index into `COLORS`.
+pub fn color(s: &Settings, st: &Status) -> usize {
+    match st.phase {
+        "Recording" if st.sound && (!s.mic || st.mic_live) => 0,
+        "Paused" => 1,
+        _ => 2,
     }
-    fn balloon(&self, ok: bool, msg: &str) {
-        let mut d = self.data();
-        d.uFlags = NIF_INFO;
-        d.dwInfoFlags = if ok { NIIF_INFO } else { NIIF_WARNING };
-        put(&mut d.szInfoTitle, "RustClipper");
-        put(&mut d.szInfo, msg);
-        unsafe {
-            Shell_NotifyIconW(NIM_MODIFY, &d);
+}
+pub fn tip(s: &Settings, st: &Status) -> String {
+    format!(
+        "RustClipper  •  {}  •  {}\nMic {}  •  Desktop audio {}\n{}",
+        st.phase,
+        clock(st.seconds.min(s.minutes * 60)),
+        mic(s, st),
+        if st.sound { "live" } else { "off" },
+        if st.saving {
+            "Saving clip…"
+        } else {
+            &st.detail
         }
-    }
-    fn refresh(&mut self) {
-        let (st, notice) = {
-            let mut g = self.shared.lock().unwrap();
-            let n = g.notice.take();
-            (g.clone(), n)
-        };
-        let tip = format!(
-            "RustClipper  •  {}  •  {}\nMic {}  •  Desktop audio {}\n{}",
+    )
+}
+pub fn menu(s: &Settings, st: &Status, save_key: &str) -> Vec<Row> {
+    let mut rows = vec![
+        Row::Note(format!(
+            "RustClipper    •    {}    {}",
             st.phase,
-            clock(st.seconds.min(self.cfg.minutes * 60)),
-            mic(&self.cfg, &st),
-            if st.sound { "live" } else { "off" },
-            if st.saving {
-                "Saving clip…"
-            } else {
-                &st.detail
-            }
-        );
-        if !self.added || self.tooltip != tip {
-            let mut d = self.data();
-            d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-            d.uCallbackMessage = TRAY;
-            d.hIcon = self.icons[match st.phase {
-                "Recording" if st.sound && (!self.cfg.mic || st.mic_live) => 0,
-                "Paused" => 1,
-                _ => 2,
-            }];
-            put(&mut d.szTip, &tip);
-            self.added = unsafe {
-                Shell_NotifyIconW(if self.added { NIM_MODIFY } else { NIM_ADD }, &d) != 0
-            };
-            self.tooltip = tip;
-        }
-        if let Some((ok, msg)) = notice {
-            self.balloon(ok, &msg)
-        }
+            clock(st.seconds.min(s.minutes * 60))
+        )),
+        Row::Note(format!(
+            "AV1    {}    {:.2} GB buffered",
+            s.screen(),
+            st.bytes as f64 / 1e9
+        )),
+    ];
+    if matches!(st.phase, "Retrying" | "Waiting") || st.detail.contains("unavailable") {
+        rows.push(Row::Note(st.detail.chars().take(78).collect()));
     }
-    fn menu(&self) -> usize {
-        let s = &self.cfg;
-        let st = self.shared.lock().unwrap().clone();
-        unsafe {
-            let m = CreatePopupMenu();
-            text(
-                m,
-                0,
-                &format!(
-                    "RustClipper    •    {}    {}",
-                    st.phase,
-                    clock(st.seconds.min(s.minutes * 60))
-                ),
-                MF_GRAYED,
-            );
-            text(
-                m,
-                0,
-                &format!(
-                    "AV1    {}    {:.2} GB buffered",
-                    s.screen(),
-                    st.bytes as f64 / 1e9
-                ),
-                MF_GRAYED,
-            );
-            if st.phase == "Retrying" || st.detail.contains("unavailable") {
-                text(
-                    m,
-                    0,
-                    &st.detail.chars().take(78).collect::<String>(),
-                    MF_GRAYED,
-                );
-            }
-            divider(m);
-            let key = if self.save_hotkey { "\tAlt+F10" } else { "" };
-            item(m, SAVE, &format!("Save last {} min{key}", s.minutes));
-            let recent = CreatePopupMenu();
-            for (i, &n) in SAVE_RECENT.iter().enumerate() {
-                if n <= s.minutes * 60 {
-                    item(
-                        recent,
-                        100 + i,
-                        &if n < 60 {
-                            format!("Last {n} seconds")
-                        } else {
-                            format!("Last {} min", n / 60)
-                        },
-                    );
-                }
-            }
-            item(recent, ALL, "Everything still buffered");
-            text(m, recent as usize, "Save a different length", MF_POPUP);
-            item(m, CLIPS, "Open clips folder");
-            divider(m);
-            item(
-                m,
-                MIC,
-                &format!(
-                    "{} microphone\t{}",
-                    if s.mic { "Mute" } else { "Unmute" },
-                    mic(s, &st)
-                ),
-            );
-            item(
-                m,
-                PAUSE,
-                if s.active {
-                    "Pause recording"
-                } else {
-                    "Resume recording"
-                },
-            );
-            divider(m);
-            choices(
-                m,
-                &format!("Replay length\t{} min", s.minutes),
-                20,
-                MINUTES,
-                s.minutes,
-                |v| format!("{v} min"),
-            );
-            choices(
-                m,
-                &format!("Resolution\t{}p", s.height),
-                40,
-                SIZES,
-                s.height,
-                |h| format!("{} × {h}", h * 16 / 9),
-            );
-            choices(
-                m,
-                &format!("Frame rate\t{} fps", s.fps),
-                50,
-                RATE,
-                s.fps,
-                |v| format!("{v} fps"),
-            );
-            choices(m, "Video quality", 60, QUALITY, s.quality, |v| {
+    let mut recent: Vec<_> = SAVE_RECENT
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n <= s.minutes * 60)
+        .map(|(i, &n)| {
+            let label = if n < 60 {
+                format!("Last {n} seconds")
+            } else {
+                format!("Last {} min", n / 60)
+            };
+            item(100 + i, label, "")
+        })
+        .collect();
+    recent.push(item(ALL, "Everything still buffered", ""));
+    rows.extend([
+        Row::Line,
+        item(SAVE, format!("Save last {} min", s.minutes), save_key),
+        Row::Group {
+            label: "Save a different length".into(),
+            rows: recent,
+        },
+        item(CLIPS, "Open clips folder", ""),
+        Row::Line,
+        item(
+            MIC,
+            format!("{} microphone", if s.mic { "Mute" } else { "Unmute" }),
+            mic(s, st),
+        ),
+        item(
+            PAUSE,
+            if s.active {
+                "Pause recording"
+            } else {
+                "Resume recording"
+            },
+            "",
+        ),
+        Row::Line,
+        choices(
+            20,
+            "Replay length",
+            format!("{} min", s.minutes),
+            MINUTES,
+            s.minutes,
+            |v| format!("{v} min"),
+        ),
+        choices(
+            40,
+            "Resolution",
+            format!("{}p", s.height),
+            SIZES,
+            s.height,
+            |h| format!("{} × {h}", h * 16 / 9),
+        ),
+        choices(
+            50,
+            "Frame rate",
+            format!("{} fps", s.fps),
+            RATE,
+            s.fps,
+            |v| format!("{v} fps"),
+        ),
+        choices(
+            60,
+            "Video quality",
+            String::new(),
+            QUALITY,
+            s.quality,
+            |v| {
                 match v {
                     30 => "Smaller files",
                     25 => "Balanced",
                     _ => "More detail",
                 }
                 .into()
-            });
-            divider(m);
-            item(m, LOG, "Open recorder log");
-            item(m, QUIT, "Quit and discard unsaved replay");
-            let mut p = POINT::default();
-            GetCursorPos(&mut p);
-            SetForegroundWindow(self.h);
-            let choice = TrackPopupMenu(
-                m,
-                TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
-                p.x,
-                p.y,
-                0,
-                self.h,
-                null(),
-            );
-            PostMessageW(self.h, WM_NULL, 0, 0);
-            DestroyMenu(m);
-            choice as usize
-        }
+            },
+        ),
+        Row::Line,
+        item(LOG, "Open recorder log", ""),
+        item(QUIT, "Quit and discard unsaved replay", ""),
+    ]);
+    rows
+}
+/// Color of one pixel in the 32 × 32 tray icon, or None outside the badge.
+pub fn pixel(x: usize, y: usize, rgb: [u8; 3]) -> Option<[u8; 3]> {
+    let dx = x as f64 - 15.5;
+    let dy = y as f64 - 15.5;
+    let r = (dx * dx + dy * dy).sqrt();
+    if r > 15.5 {
+        return None;
     }
-    fn dispatch(&mut self, mut id: usize) -> Result<bool> {
-        if id == OPEN {
-            id = self.menu();
-        }
+    Some(
+        if r < 5.5
+            || (9.0..=12.2).contains(&r) && !(dx < 0.0 && dy < 0.0 && dy > dx * 0.85)
+            || ((5..=12).contains(&x) && (5..=11).contains(&y) && x + y <= 17)
+        {
+            rgb
+        } else {
+            [22, 28, 37]
+        },
+    )
+}
+
+pub struct Controls {
+    pub cfg: Settings,
+    pub shared: Shared,
+    pub tx: mpsc::Sender<Action>,
+}
+impl Controls {
+    pub fn status(&self) -> (Status, Option<(bool, String)>) {
+        let mut g = self.shared.lock().unwrap();
+        let notice = g.notice.take();
+        (g.clone(), notice)
+    }
+    /// Returns false when the app should quit.
+    pub fn dispatch(&mut self, id: usize) -> Result<bool> {
         let mut next = self.cfg.clone();
         match id {
             QUIT => return Ok(false),
@@ -354,11 +261,11 @@ impl Tray {
             RESUME => next.active = true,
             CLIPS => {
                 fs::create_dir_all(next.clips())?;
-                win::open(&next.clips());
+                os::open(&next.clips());
                 return Ok(true);
             }
             LOG => {
-                win::open(&state_dir().join("RustClipper.log"));
+                os::open(&state_dir().join("RustClipper.log"));
                 return Ok(true);
             }
             20..=27 => next.minutes = MINUTES[id - 20],
@@ -382,123 +289,32 @@ impl Tray {
         Ok(true)
     }
 }
-fn shortcut_message(save: bool, menu: bool) -> &'static str {
-    match (save, menu) {
-        (true, true) => "Alt+F10 saves a clip. Alt+Z opens controls.",
-        (true, false) => "Alt+F10 saves a clip. Open controls from the tray.",
-        (false, true) => "Alt+F10 is unavailable. Use Alt+Z to save from the menu.",
-        _ => "Shortcuts unavailable. Use the tray icon to save a clip.",
-    }
-}
-#[test]
-fn only_advertise_available_shortcuts() {
-    assert!(!shortcut_message(false, false).contains("Alt"));
-    assert!(!shortcut_message(true, false).contains("Alt+Z"));
-    assert!(!shortcut_message(false, true).contains("Alt+F10 saves"));
-    assert!(shortcut_message(true, true).contains("Alt+F10 saves"));
-}
-pub fn run(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>, show: bool) -> Result<()> {
-    unsafe {
-        let class = wide(CLASS);
-        let inst = GetModuleHandleW(null());
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(proc),
-            hInstance: inst,
-            lpszClassName: class.as_ptr(),
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn menu_marks_current_settings_and_hides_longer_saves() {
+        let s = Settings {
+            minutes: 2,
+            height: 1440,
             ..Default::default()
         };
-        if RegisterClassW(&wc) == 0 {
-            bail!("Could not register tray window")
-        }
-        let h = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            class.as_ptr(),
-            wide("RustClipper").as_ptr(),
-            WS_POPUP,
-            0,
-            0,
-            1,
-            1,
-            null_mut(),
-            null_mut(),
-            inst,
-            null(),
-        );
-        if h.is_null() {
-            bail!("Could not create the tray window")
-        }
-        let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
-        let save_hotkey =
-            RegisterHotKey(h, SAVE as i32, MOD_ALT | MOD_NOREPEAT, VK_F10 as u32) != 0;
-        let menu_hotkey = RegisterHotKey(h, OPEN as i32, MOD_ALT | MOD_NOREPEAT, b'Z' as u32) != 0;
-        let mut tray = Tray {
-            h,
-            shared,
-            tx,
-            cfg,
-            icons: [
-                icon([83, 238, 175]),
-                icon([186, 196, 210]),
-                icon([255, 180, 73]),
-            ],
-            tooltip: String::new(),
-            save_hotkey,
-            menu_hotkey,
-            added: false,
+        let rows = menu(&s, &Status::default(), "Alt+F10");
+        assert!(rows.contains(&item(SAVE, "Save last 2 min", "Alt+F10")));
+        let Some(Row::Group { rows: recent, .. }) =
+            rows.iter().find(|r| matches!(r, Row::Group { .. }))
+        else {
+            panic!("No recent saves")
         };
-        tray.refresh();
-        log(format!(
-            "Tray added={}  Alt+F10={}  Alt+Z={}",
-            tray.added, tray.save_hotkey, tray.menu_hotkey
-        ));
-        if tray.cfg.active {
-            let mic = if tray.cfg.mic {
-                "microphone on"
-            } else {
-                "microphone muted"
-            };
-            let help = shortcut_message(save_hotkey, menu_hotkey);
-            tray.balloon(true, &format!("Desktop capture enabled, {mic}. {help}"));
-        }
-        if show {
-            PostMessageW(h, CONTROL, OPEN, 0);
-        }
-        SetTimer(h, 1, 500, None);
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
-            let cmd = match m.message {
-                WM_HOTKEY | CONTROL => m.wParam,
-                TRAY if matches!(m.lParam as u32, WM_RBUTTONUP | WM_LBUTTONUP) => OPEN,
-                TRAY if m.lParam as u32 == NIN_BALLOONUSERCLICK => CLIPS,
-                WM_TIMER => {
-                    tray.refresh();
-                    continue;
-                }
-                x if x == taskbar => {
-                    tray.added = false;
-                    tray.refresh();
-                    continue;
-                }
-                _ => {
-                    TranslateMessage(&m);
-                    DispatchMessageW(&m);
-                    continue;
-                }
-            };
-            match tray.dispatch(cmd) {
-                Ok(true) => tray.refresh(),
-                Ok(false) => break,
-                Err(e) => tray.balloon(false, &e.to_string()),
-            }
-        }
-        KillTimer(h, 1);
-        UnregisterHotKey(h, 1);
-        UnregisterHotKey(h, 2);
-        Shell_NotifyIconW(NIM_DELETE, &tray.data());
-        for ic in tray.icons {
-            DestroyIcon(ic);
-        }
-        DestroyWindow(h);
+        assert_eq!(recent.len(), 4, "30 s, 1 min, 2 min and everything");
+        let picked: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Choices { base, current, .. } => Some(base + current.unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(picked, [21, 41, 51, 61]);
     }
-    Ok(())
 }
