@@ -28,7 +28,7 @@ RustClipper sits in your tray and keeps a rolling recording of your screen, syst
 | Control | What it does |
 | --- | --- |
 | <kbd>Alt</kbd> + <kbd>F10</kbd> | Save the full replay. |
-| <kbd>Alt</kbd> + <kbd>Z</kbd> | Open the menu on Windows. Clicking the tray icon works everywhere. |
+| <kbd>Alt</kbd> + <kbd>Z</kbd> | Open the menu on Windows. Clicking the tray icon does the same. |
 | **Save a different length** | Save the last 30 seconds, a few minutes or everything still buffered. |
 | **Change clips folder…** | Choose where clips and the buffer go. |
 | **Mute microphone** | Keep recording without your mic. |
@@ -39,7 +39,7 @@ The tray icon is **green** while recording, **gray** while paused and **amber** 
 
 The same menu sets the replay length from one minute to an hour, the resolution to 1080p, 1440p or 2160p, the frame rate to 30 or 60 fps, and the video quality.
 
-On Linux, the save shortcut becomes <kbd>Alt</kbd> + <kbd>Shift</kbd> + <kbd>F10</kbd> when the desktop already uses <kbd>Alt</kbd> + <kbd>F10</kbd>. You can also bind any key to `RustClipper --save`. `--start`, `--pause` and `--quit` work the same way.
+On Linux, `pkill -USR1 RustClipper` saves a clip too. Bind it to a key if your desktop does not give apps shortcuts, such as GNOME 47 and older on Wayland.
 
 ## Performance
 
@@ -51,7 +51,7 @@ Ten minutes of 4K takes up to about 3 GB of disk, and the space is reused as the
 
 ## Install
 
-You need an NVIDIA GPU with AV1 encoding, which means a GeForce RTX 40 series or newer.
+You need 64-bit Windows or Linux and an NVIDIA GPU with AV1 encoding, which means a GeForce RTX 40 series or newer.
 
 ### Windows
 
@@ -61,26 +61,25 @@ You need an NVIDIA GPU with AV1 encoding, which means a GeForce RTX 40 series or
 
 ### Linux
 
-1. Install [Rust](https://rustup.rs/), a C linker and FFmpeg 6.1 or later. On Ubuntu, `sudo apt install build-essential ffmpeg` covers the last two. Wayland also needs `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-gl`.
+1. Install [Rust](https://rustup.rs/), a C linker and FFmpeg 6.1 or later. On Ubuntu 24.04 or later, `sudo apt install build-essential ffmpeg` covers the last two. Wayland also needs `gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base gstreamer1.0-gl`.
 2. Run `./build.sh --install` in the project folder.
-3. Open **RustClipper** from your app launcher and choose **Resume recording** in the tray. On Wayland, pick the screen to share once.
+3. Open **RustClipper** from your app launcher, then choose **Resume recording** in the tray. Wayland asks once which screen to share.
 
-Sound works with PipeWire and PulseAudio. GNOME needs the AppIndicator extension to show tray icons, which Ubuntu includes.
+GNOME shows tray icons through the AppIndicator extension, which Ubuntu includes.
 
 > [!IMPORTANT]
 > RustClipper records your whole primary screen, system sound and microphone. The microphone is on by default. Mute it or pause from the tray whenever you need privacy.
 
-To update, quit RustClipper and run the install command again. To remove it, turn off starting at sign-in, quit, then delete the app, its launcher, its settings and its log. Your clips stay where they are.
+To update, quit RustClipper and run the install command again. To remove it, turn off starting at sign-in, quit, then delete the app, its settings and its shortcut. Your clips stay where they are.
 
 ## Your files
 
-| Contents | Windows | Linux |
-| --- | --- | --- |
-| Your clips | `Videos\RustClipper` | `~/Videos/RustClipper` |
-| The rolling buffer, which cleans up after itself | `.rustclipper` in the clips folder | `.rustclipper` in the clips folder |
-| The app | `%LOCALAPPDATA%\RustClipper` | `~/.local/bin/RustClipper` |
-| Settings | `%LOCALAPPDATA%\RustClipper` | `~/.config/RustClipper` |
-| Log | `%LOCALAPPDATA%\RustClipper` | `~/.local/state/RustClipper` |
+| Location | Contents |
+| --- | --- |
+| `RustClipper` in your Videos folder | Your clips. |
+| `.rustclipper` inside that | The rolling buffer, which cleans up after itself. |
+| `%LOCALAPPDATA%\RustClipper` | On Windows, the app, its settings and its log. |
+| `~/.config/RustClipper` | On Linux, the settings and the log. The app is `~/.local/bin/RustClipper`, with its shortcut in `~/.local/share/applications`. |
 
 Move clips to another drive at any time with **Change clips folder…**. Recording pauses when a drive drops below 10 GB free and resumes by itself once there is room.
 
@@ -88,19 +87,20 @@ After a crash, RustClipper recovers the buffered footage the next time it starts
 
 ## How it works
 
-FFmpeg captures the desktop and encodes it on the GPU into two-second pieces. RustClipper mixes the audio, keeps the pieces that still matter and deletes the rest. Saving sets the right pieces aside and joins them without re-encoding, so clips keep their full quality.
+FFmpeg captures the desktop and encodes it on the GPU into two-second pieces. RustClipper keeps the pieces that still matter and deletes the rest. Saving sets the right pieces aside and joins them without re-encoding, so clips keep their full quality.
 
 Windows interrupts desktop capture whenever a full-screen game opens, closes or loses focus. RustClipper is recording again in under half a second and keeps it all in one clip.
 
 | File | Role |
 | --- | --- |
+| [main.rs](src/main.rs) | Settings and startup |
 | [engine.rs](src/engine.rs) | Recording, recovery and saves |
 | [replay.rs](src/replay.rs) | The rolling buffer and MP4 export |
-| [audio.rs](src/audio.rs) | System sound and microphone mixing |
 | [ui.rs](src/ui.rs) | What the menu says and does |
-| [main.rs](src/main.rs) | Settings and startup |
-| [windows/](src/windows) | Desktop duplication, WASAPI, the tray and shortcuts |
-| [linux/](src/linux) | X11 and Wayland capture, PulseAudio, the tray and shortcuts |
+| [win.rs](src/win.rs) | Windows calls, screen capture and the tray |
+| [wasapi.rs](src/wasapi.rs) | System sound and microphone mixing on Windows |
+| [linux.rs](src/linux.rs) | Linux calls, X11 and sound capture, and the tray |
+| [wayland.rs](src/wayland.rs) | Wayland capture and shortcut |
 
 `.\build.ps1 -Test` or `./build.sh --test` builds the app and runs every test, including a full record, crash and export cycle on the GPU.
 

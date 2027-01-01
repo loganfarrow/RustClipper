@@ -3,7 +3,7 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     }
     println!("cargo:rerun-if-changed=assets");
-    // Explorer shows the first icon. windows/ui.rs loads the others by number.
+    // Explorer shows the first icon. win.rs loads the others by number.
     winresource::WindowsResource::new()
         .set("ProductName", "RustClipper")
         .set("FileDescription", "RustClipper")

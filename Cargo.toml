@@ -28,24 +28,22 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
-# These speak socket protocols, so building needs no -dev packages.
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
-futures-util = { version = "0.3", default-features = false }
-# Desktop audio and microphone, on PulseAudio or PipeWire.
-pulseaudio = "0.3.2"
-# Monitor layout and shortcuts on X11.
-x11rb = { version = "0.14", features = ["randr"] }
-# The folder picker, and screen sharing and shortcuts on Wayland.
-ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "global_shortcuts", "screencast"] }
-# Tray icon and notifications.
+# Screen sharing and shortcuts on Wayland.
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "global_shortcuts", "screencast"] }
+futures = { version = "0.3", default-features = false, features = ["executor", "std"] }
+# The primary monitor and shortcuts on X11.
+global-hotkey = "0.11"
+x11rb = { version = "0.13", features = ["randr"] }
+# The tray icon and the folder picker.
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
-zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+# Folders, local time, free space and signals.
+dirs = "7"
+jiff = { version = "1.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+rustix = { version = "1", features = ["fs", "process"] }
+signal-hook = "0.4"
 
 [profile.release]
 strip = true
 lto = "thin"
-
-# It clears a 1 MiB buffer on every read, which cannot keep up with live audio unless optimized.
-[profile.dev.package.pulseaudio]
-opt-level = 3

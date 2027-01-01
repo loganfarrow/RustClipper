@@ -190,9 +190,18 @@ impl Controls {
     pub fn status(&self) -> Status {
         self.shared.lock().unwrap().clone()
     }
-    /// A message from the recorder, to show once.
-    pub fn notice(&self) -> Option<(bool, String)> {
-        self.shared.lock().unwrap().notice.take()
+    /// Catch up with the recorder. Returns its latest message, to show once.
+    pub fn notice(&mut self) -> Option<(bool, String)> {
+        let mut st = self.shared.lock().unwrap();
+        let (notice, stopped) = (st.notice.take(), std::mem::take(&mut st.stopped));
+        drop(st);
+        if stopped {
+            let _ = self.apply(Settings {
+                active: false,
+                ..self.cfg.clone()
+            });
+        }
+        notice
     }
     /// Returns false when the app should close.
     pub fn dispatch(&mut self, command: Command) -> Result<bool> {
@@ -204,7 +213,7 @@ impl Controls {
             Command::Save(seconds) => self.tx.send(Action::Save(seconds))?,
             Command::Apply(next) => self.apply(next)?,
             Command::OpenClips => {
-                os::create_dir(&self.cfg.root)?;
+                fs::create_dir_all(&self.cfg.root)?;
                 os::open(&self.cfg.root);
             }
             Command::ChooseFolder => {
@@ -249,7 +258,7 @@ impl Controls {
             root,
             ..self.cfg.clone()
         };
-        os::create_dir(&next.buffer())
+        fs::create_dir_all(next.buffer())
             .with_context(|| format!("Cannot save clips in {}", next.root.display()))?;
         self.apply(next)?;
         let root = self.cfg.root.display();

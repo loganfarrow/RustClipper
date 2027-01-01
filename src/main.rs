@@ -1,21 +1,23 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![allow(unsafe_op_in_unsafe_fn)]
 
-mod audio;
 mod engine;
 mod replay;
 mod ui;
 
-// Each system folder provides the same interface: process, file and desktop calls here,
-// audio::{Host, Input}, capture::Screen and ui::{run, open_running}.
 #[cfg(target_os = "linux")]
-#[path = "linux/mod.rs"]
-mod os;
+mod linux;
 #[cfg(windows)]
-#[path = "windows/mod.rs"]
-mod os;
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("RustClipper supports Windows and Linux");
+mod wasapi;
+#[cfg(target_os = "linux")]
+mod wayland;
+#[cfg(windows)]
+mod win;
+// Both systems provide the same functions. The shared code calls them through `os`.
+#[cfg(target_os = "linux")]
+use linux as os;
+#[cfg(windows)]
+use win as os;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -50,13 +52,13 @@ impl Default for Settings {
             fps: 60,
             quality: 25,
             root: os::videos().unwrap_or_default().join("RustClipper"),
-            ffmpeg: os::default_ffmpeg(),
+            ffmpeg: os::ffmpeg(),
         }
     }
 }
 impl Settings {
     fn file() -> PathBuf {
-        os::config_dir().join("settings.json")
+        state_dir().join("settings.json")
     }
     fn load() -> Result<Self> {
         let s: Self = if Self::file().exists() {
@@ -69,7 +71,7 @@ impl Settings {
             || !(1..=60).contains(&s.minutes)
             || !(15..=40).contains(&s.quality)
             || !s.root.is_absolute()
-            || !s.ffmpeg.is_absolute()
+            || !(s.ffmpeg.is_absolute() || s.ffmpeg == os::ffmpeg())
         {
             bail!("Invalid settings. Check settings.json.")
         }
@@ -131,6 +133,8 @@ struct Status {
     sound: bool,
     notice: Option<(bool, String)>,
     saving: bool,
+    /// The user stopped recording from outside the menu, which has to catch up.
+    stopped: bool,
 }
 type Shared = Arc<Mutex<Status>>;
 fn notify(shared: &Shared, ok: bool, msg: String) {
@@ -146,11 +150,11 @@ enum Action {
     Fault,
 }
 fn run() -> Result<()> {
-    os::create_dir(state_dir())?;
-    os::create_dir(&os::config_dir())?;
-    os::init();
+    fs::create_dir_all(state_dir())?;
+    #[cfg(windows)]
+    win::see_real_pixels();
     let Some(_guard) = os::instance()? else {
-        os::ui::open_running();
+        os::open_running();
         return Ok(());
     };
     let settings = Settings::load().context("Loading RustClipper settings")?;
@@ -160,7 +164,7 @@ fn run() -> Result<()> {
     let worker = std::thread::spawn(move || engine::run(cfg, shared, rx));
     // Open the menu unless the app was started at sign-in.
     let show = env::args().nth(1).as_deref() != Some("--startup");
-    let res = os::ui::run(settings, status, tx.clone(), show);
+    let res = os::run(settings, status, tx.clone(), show);
     let _ = tx.send(Action::Quit);
     let _ = worker.join();
     res

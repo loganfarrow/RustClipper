@@ -1,46 +1,49 @@
 use super::{
-    audio::AudioState,
-    os::capture::{ENCODER, Screen},
     replay::{RESERVE, Ring, STEP},
     *,
 };
 use std::{
-    io::{BufRead, BufReader},
-    process::{Child, ChildStderr, Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    fmt,
+    io::{BufRead, BufReader, Read},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
     thread,
     time::{Duration, Instant},
 };
 
-/// What to record. Each system provides its screen. The tests use a pattern.
-pub trait Source {
-    /// Why capture cannot start right now, such as a locked screen.
-    fn blocked(&mut self) -> Option<String> {
-        None
-    }
-    /// Prepare a capture that starts at `epoch`, in milliseconds.
-    fn open(&mut self, s: &Settings, epoch: u64) -> Result<Video>;
-    /// Called during capture. An error starts a new one.
-    fn check(&mut self) -> Result<()> {
-        Ok(())
-    }
-    /// Captures have failed this many times in a row without finishing a piece.
-    fn failed(&mut self, _times: u32) {}
-    /// Recording was paused.
-    fn release(&mut self) {}
+/// One run of FFmpeg and whatever feeds it.
+pub struct Recording {
+    /// When it started, in milliseconds.
+    pub id: u64,
+    pub ffmpeg: Child,
+    /// Width, height and frame rate. Runs that share a format join into one clip.
+    pub format: String,
+    pub input: Box<dyn Input>,
 }
-pub struct Video {
-    /// FFmpeg arguments to place before and after the audio input.
-    pub options: Vec<String>,
-    pub input: Vec<String>,
-    /// The FFmpeg filter that produces the picture.
-    pub filter: String,
-    /// Width and height. Runs that share them and the frame rate join into one clip.
-    pub size: (u32, u32),
-    /// Seconds allowed before the first piece is finished.
-    pub patience: u64,
+pub trait Input {
+    /// Returns whether the microphone and desktop sound are live. An error ends the recording
+    /// and starts the next one.
+    fn check(&mut self, s: &Settings) -> Result<(bool, bool)>;
+    /// Called right before FFmpeg is stopped.
+    fn stop(&mut self) {}
 }
-/// The screen's own size, or smaller to match the chosen height.
+/// Starts a recording of the screen.
+type Source = fn(&Settings) -> Result<Recording>;
+
+/// An error for when there is nothing to record, although nothing failed.
+#[derive(Debug)]
+pub struct Hold {
+    pub why: &'static str,
+    /// The user said no, so stay paused. Otherwise keep trying.
+    pub pause: bool,
+}
+impl fmt::Display for Hold {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.why)
+    }
+}
+
+/// The size to record a screen of this size at. It is never enlarged.
 pub fn fit(s: &Settings, (width, height): (u32, u32)) -> (u32, u32) {
     if s.height < height {
         ((width * s.height / height) & !1, s.height)
@@ -48,21 +51,13 @@ pub fn fit(s: &Settings, (width, height): (u32, u32)) -> (u32, u32) {
         (width, height)
     }
 }
-pub fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
-    list.map(String::from).into()
-}
-/// Keep the first few complaints from a media process in the recorder log.
-pub fn log_errors(name: &'static str, stderr: ChildStderr) {
-    thread::spawn(move || {
-        let lines = BufReader::new(stderr).lines().map_while(Result::ok);
-        for (i, line) in lines.enumerate() {
-            if i < 8 {
-                log(format!("{name}: {line}"))
-            }
-        }
-    });
-}
-fn recorder(s: &Settings, video: &Video) -> Command {
+/// FFmpeg with the options every recording shares. `input` has to provide the streams.
+pub fn recorder<'a>(
+    s: &Settings,
+    id: u64,
+    format: &str,
+    input: impl IntoIterator<Item = &'a str>,
+) -> Command {
     let (target, max) = match s.height {
         2160 => (40, 60),
         1440 => (25, 40),
@@ -70,22 +65,12 @@ fn recorder(s: &Settings, video: &Video) -> Command {
     };
     let mut cmd = Command::new(&s.ffmpeg);
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"])
-        .args(&video.options)
-        .args(["-probesize", "32", "-analyzeduration", "0"])
-        .args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0"])
-        .args(&video.input)
-        .args(["-filter_complex", &video.filter])
-        .args(["-map", "[v]", "-map", "0:a", "-c:v", "av1_nvenc"])
-        .args(["-preset", "p4"])
-        .args(ENCODER)
-        .args(["-bf", "0"])
+        .args(input)
+        .args(["-c:v", "av1_nvenc", "-preset", "p4"])
+        .args(["-surfaces", "6", "-delay", "2", "-bf", "0"])
         .args(["-rc", "vbr", "-cq", &s.quality.to_string()])
-        .args([
-            "-b:v",
-            &format!("{target}M"),
-            "-maxrate",
-            &format!("{max}M"),
-        ])
+        .args(["-b:v", &format!("{target}M")])
+        .args(["-maxrate", &format!("{max}M")])
         .args(["-bufsize", &format!("{}M", max * 2)])
         .args(["-g", &(s.fps * STEP).to_string(), "-forced-idr", "1"])
         .args(["-force_key_frames", &format!("expr:gte(t,n_forced*{STEP})")])
@@ -93,46 +78,54 @@ fn recorder(s: &Settings, video: &Video) -> Command {
         .args(["-f", "segment", "-segment_time", &STEP.to_string()])
         .args(["-reset_timestamps", "1", "-segment_format", "matroska"])
         // Print the name of each piece once it is finished.
-        .args(["-segment_list", "pipe:1", "-segment_list_type", "flat"]);
+        .args(["-segment_list", "pipe:1", "-segment_list_type", "flat"])
+        .arg(format!("RustClipper-{id}-{format}-%08d.mkv"))
+        .current_dir(s.buffer())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     cmd
+}
+pub fn log_errors(program: &'static str, stderr: impl Read + Send + 'static) {
+    thread::spawn(move || {
+        let lines = BufReader::new(stderr).lines().map_while(Result::ok);
+        for (i, line) in lines.enumerate() {
+            if i < 8 {
+                log(format!("{program}: {line}"))
+            }
+        }
+    });
 }
 
 struct Capture {
-    child: Child,
-    audio: Arc<AudioState>,
-    pump: Option<thread::JoinHandle<()>>,
+    ffmpeg: Child,
+    input: Box<dyn Input>,
+    /// Whether the microphone and desktop sound are live.
+    live: (bool, bool),
     finished: Arc<AtomicU64>,
     dir: PathBuf,
     id: u64,
     format: String,
-    patience: u64,
     /// Pieces already in the buffer. The piece with this number is still being written.
     seq: u64,
     birth: Instant,
     last: Instant,
 }
 impl Capture {
-    fn start(s: &Settings, source: &mut dyn Source) -> Result<Self> {
+    fn start(s: &Settings, source: Source) -> Result<Self> {
         let dir = s.buffer();
-        os::create_dir(&dir)?;
+        fs::create_dir_all(&dir)?;
         ensure!(
             os::free(&dir)? > RESERVE + 500_000_000,
             "Less than 10.5 GB free on the replay drive"
         );
-        let id = now_ms();
-        let start = os::ticks();
-        let video = source.open(s, id)?;
-        let format = format!("{}x{}x{}", video.size.0, video.size.1, s.fps);
-        let mut child = os::spawn(
-            recorder(s, &video)
-                .arg(format!("RustClipper-{id}-{format}-%08d.mkv"))
-                .current_dir(&dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?;
+        let Recording {
+            id,
+            mut ffmpeg,
+            format,
+            input,
+        } = source(s)?;
 
-        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let (stdout, stderr) = (ffmpeg.stdout.take().unwrap(), ffmpeg.stderr.take().unwrap());
         let finished = Arc::new(AtomicU64::new(0));
         let count = finished.clone();
         thread::spawn(move || {
@@ -141,23 +134,15 @@ impl Capture {
             }
         });
         log_errors("FFmpeg", stderr);
-        let audio = Arc::new(AudioState::default());
-        audio.active.store(true, Relaxed);
-        audio.mic_on.store(s.mic, Relaxed);
-        let pump = child
-            .stdin
-            .take()
-            .map(|pipe| audio::spawn(pipe, start, audio.clone()));
         log(format!("Capture started / {format} / {id}"));
         Ok(Self {
-            child,
-            audio,
-            pump,
+            ffmpeg,
+            input,
+            live: (false, false),
             finished,
             dir,
             id,
             format,
-            patience: video.patience,
             seq: 0,
             birth: Instant::now(),
             last: Instant::now(),
@@ -176,14 +161,16 @@ impl Capture {
         }
         Ok(())
     }
-    fn check(&mut self) -> Result<()> {
-        if let Some(exit) = self.child.try_wait()? {
-            bail!("FFmpeg exited ({exit})")
+    fn check(&mut self, s: &Settings) -> Result<()> {
+        match (self.input.check(s), self.ffmpeg.try_wait()?) {
+            // When the user ends the sharing, FFmpeg exits too.
+            (Err(e), _) if e.is::<Hold>() => return Err(e),
+            (_, Some(exit)) => bail!("FFmpeg exited ({exit})"),
+            (live, None) => self.live = live?,
         }
-        if self.pump.as_ref().is_some_and(|h| h.is_finished()) {
-            bail!("Audio input disconnected")
-        }
-        let limit = if self.seq == 0 { self.patience } else { 10 };
+        // On Linux, FFmpeg spends up to 15 seconds compiling the first time it scales the screen.
+        let first = cfg!(target_os = "linux") && self.seq == 0;
+        let limit = if first { 60 } else { 10 };
         if self.last.elapsed() > Duration::from_secs(limit) {
             bail!("No new segment for {limit} seconds")
         }
@@ -195,12 +182,9 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.audio.active.store(false, Relaxed);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(h) = self.pump.take() {
-            let _ = h.join();
-        }
+        self.input.stop();
+        let _ = self.ffmpeg.kill();
+        let _ = self.ffmpeg.wait();
         let _ = fs::remove_file(self.path(self.seq));
         log("Capture stopped");
     }
@@ -238,7 +222,7 @@ fn saver(ffmpeg: PathBuf, shared: Shared, jobs: mpsc::Receiver<Job>) {
 struct Engine {
     cfg: Settings,
     shared: Shared,
-    source: Box<dyn Source>,
+    source: Source,
     jobs: mpsc::Sender<Job>,
     ring: Ring,
     session: Option<Capture>,
@@ -251,9 +235,9 @@ struct Engine {
     problem: Option<String>,
 }
 pub fn run(cfg: Settings, shared: Shared, actions: mpsc::Receiver<Action>) {
-    record(cfg, shared, actions, Box::new(Screen::new()))
+    record(cfg, shared, actions, os::record)
 }
-fn record(cfg: Settings, shared: Shared, actions: mpsc::Receiver<Action>, source: Box<dyn Source>) {
+fn record(cfg: Settings, shared: Shared, actions: mpsc::Receiver<Action>, source: Source) {
     let (jobs, queue) = mpsc::channel();
     let (ffmpeg, status) = (cfg.ffmpeg.clone(), shared.clone());
     let worker = thread::spawn(move || saver(ffmpeg, status, queue));
@@ -280,7 +264,7 @@ fn record(cfg: Settings, shared: Shared, actions: mpsc::Receiver<Action>, source
             #[cfg(test)]
             Ok(Action::Fault) => {
                 if let Some(c) = &mut engine.session {
-                    let _ = c.child.kill();
+                    let _ = c.ffmpeg.kill();
                 }
             }
             Ok(Action::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -304,8 +288,7 @@ impl Engine {
         let Some(c) = &mut self.session else { return };
         match c
             .collect(&mut self.ring, self.cfg.minutes)
-            .and_then(|()| c.check())
-            .and_then(|()| self.source.check())
+            .and_then(|()| c.check(&self.cfg))
         {
             Ok(()) if c.seq > 0 => {
                 self.failures = 0;
@@ -315,11 +298,23 @@ impl Engine {
             Err(e) => {
                 self.session = None;
                 self.fail(e);
-                self.source.failed(self.failures);
             }
         }
     }
     fn fail(&mut self, e: anyhow::Error) {
+        if let Some(&Hold { why, pause }) = e.downcast_ref() {
+            self.problem = (!pause).then(|| why.into());
+            if pause {
+                self.cfg.active = false;
+                self.shared.lock().unwrap().stopped = true;
+                notify(
+                    &self.shared,
+                    false,
+                    format!("{why}, so recording is paused."),
+                );
+            }
+            return;
+        }
         let reason = format!("{e:#}");
         log(&reason);
         self.failures += 1;
@@ -328,23 +323,18 @@ impl Engine {
             notify(&self.shared, false, msg);
         }
         self.problem = Some(reason);
-        // Windows cuts capture off whenever a full-screen game opens or closes, and a display can
-        // change size on any system. Start again at once.
+        // Windows cuts capture off whenever a full-screen game opens or closes. Start again at once.
         let wait = 500 * (self.failures.min(16) - 1);
         self.retry = Instant::now() + Duration::from_millis(wait as u64);
     }
     fn apply(&mut self, new: Settings) {
-        let video = |s: &Settings| (s.height, s.fps, s.quality, s.root.clone());
+        // On Linux, FFmpeg records the microphone itself and has to restart to mute it.
+        let mic = |s: &Settings| cfg!(target_os = "linux") && s.mic;
+        let video = |s: &Settings| (s.height, s.fps, s.quality, s.root.clone(), mic(s));
         if !new.active || video(&new) != video(&self.cfg) {
             self.session = None;
             self.failures = 0;
             self.problem = None;
-        }
-        if !new.active {
-            self.source.release();
-        }
-        if let Some(c) = &self.session {
-            c.audio.mic_on.store(new.mic, Relaxed);
         }
         if new.minutes != self.cfg.minutes {
             self.ring.extend(new.minutes);
@@ -384,7 +374,7 @@ impl Engine {
             return;
         }
         let dir = self.cfg.buffer();
-        match os::create_dir(&dir)
+        match fs::create_dir_all(&dir)
             .map_err(Into::into)
             .and_then(|()| replay::recover(&dir, &mut self.ring, self.cfg.minutes))
         {
@@ -403,29 +393,20 @@ impl Engine {
         {
             return;
         }
-        if let Some(reason) = self.source.blocked() {
-            self.problem = Some(reason);
-            return;
-        }
-        match Capture::start(&self.cfg, self.source.as_mut()) {
+        match Capture::start(&self.cfg, self.source) {
             Ok(c) => self.session = Some(c),
             Err(e) => self.fail(e),
         }
     }
     fn publish(&self) {
-        let live = |flag: fn(&AudioState) -> &AtomicBool| {
-            self.session
-                .as_ref()
-                .is_some_and(|c| flag(&c.audio).load(Relaxed))
-        };
+        let live = self.session.as_ref().map(|c| c.live);
         let settled = self
             .session
             .as_ref()
             .is_some_and(|c| c.birth.elapsed() > Duration::from_secs(3));
         let mut st = self.shared.lock().unwrap();
         (st.seconds, st.bytes) = self.ring.stats();
-        st.mic_live = live(|a| &a.mic);
-        st.sound = live(|a| &a.system);
+        (st.mic_live, st.sound) = live.unwrap_or_default();
         st.phase = match &self.session {
             _ if !self.cfg.active => Phase::Paused,
             None => Phase::Retrying,
@@ -445,18 +426,37 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Pattern;
-    impl Source for Pattern {
-        fn open(&mut self, s: &Settings, _: u64) -> Result<Video> {
-            let (w, h) = (s.height * 16 / 9, s.height);
-            Ok(Video {
-                options: vec![],
-                input: vec![],
-                filter: format!("testsrc2=size={w}x{h}:rate={}[v]", s.fps),
-                size: (w, h),
-                patience: 10,
-            })
+    /// Records a test picture instead of the screen.
+    #[cfg(windows)]
+    fn pattern(s: &Settings) -> Result<Recording> {
+        let size = (s.height * 16 / 9, s.height);
+        let picture = format!("testsrc2=size={}x{}:rate={}[v]", size.0, size.1, s.fps);
+        win::capture(s, now_ms(), win::qpc(), size, &picture)
+    }
+    /// Records a test picture and a tone instead of the screen and its sound.
+    #[cfg(target_os = "linux")]
+    fn pattern(s: &Settings) -> Result<Recording> {
+        struct Tone;
+        impl Input for Tone {
+            fn check(&mut self, _: &Settings) -> Result<(bool, bool)> {
+                Ok((false, true))
+            }
         }
+        let (id, w, h, fps) = (now_ms(), s.height * 16 / 9, s.height, s.fps);
+        let format = format!("{w}x{h}x{fps}");
+        let input = format!(
+            "-filter_complex testsrc2=size={w}x{h}:rate={fps},realtime[v] \
+             -filter_complex sine=r=48000,arealtime,{}[a] {}",
+            linux::ALIGN,
+            linux::OUTPUT
+        );
+        let ffmpeg = os::spawn(&mut recorder(s, id, &format, input.split_whitespace()))?;
+        Ok(Recording {
+            id,
+            ffmpeg,
+            format,
+            input: Box::new(Tone),
+        })
     }
     fn clips(dir: &Path) -> Vec<PathBuf> {
         let mut files: Vec<_> = fs::read_dir(dir)
@@ -478,14 +478,13 @@ mod tests {
             ffmpeg: env::var("RUSTCLIPPER_FFMPEG").unwrap().into(),
             ..Default::default()
         };
-        let probe = cfg
-            .ffmpeg
-            .with_file_name(format!("ffprobe{}", env::consts::EXE_SUFFIX));
+        let probe = format!("ffprobe{}", env::consts::EXE_SUFFIX);
+        let probe = cfg.ffmpeg.with_file_name(probe);
         let (tx, rx) = mpsc::channel();
         let st = Shared::default();
         let shared = st.clone();
         let mut new = cfg.clone();
-        let handle = thread::spawn(move || record(cfg, shared, rx, Box::new(Pattern)));
+        let handle = thread::spawn(move || record(cfg, shared, rx, pattern));
         let wait = |ok: &dyn Fn(&Status) -> bool| {
             for _ in 0..200 {
                 if ok(&st.lock().unwrap()) {
@@ -501,17 +500,24 @@ mod tests {
         tx.send(Action::Apply(new.clone())).unwrap();
         tx.send(Action::Save(Some(4))).unwrap();
         wait(&saved);
-        let media = Command::new(&probe)
-            .args(["-v", "error", "-count_packets", "-of", "json"])
-            .args(["-show_entries", "stream=codec_name,nb_read_packets"])
-            .arg(&clips(&new.root)[0])
-            .output()
-            .unwrap();
-        let info: serde_json::Value = serde_json::from_slice(&media.stdout).unwrap();
-        println!("{info}");
-        assert_eq!(info["streams"][0]["codec_name"], "av1");
-        assert_eq!(info["streams"][0]["nb_read_packets"], "240");
-        assert_eq!(info["streams"][1]["codec_name"], "aac");
+        let streams = |clip: &Path| {
+            let media = Command::new(&probe)
+                .args(["-v", "error", "-count_packets", "-of", "json"])
+                .args([
+                    "-show_entries",
+                    "stream=codec_name,nb_read_packets,duration",
+                ])
+                .arg(clip)
+                .output()
+                .unwrap();
+            let info: serde_json::Value = serde_json::from_slice(&media.stdout).unwrap();
+            println!("{info}");
+            info["streams"].clone()
+        };
+        let info = streams(&clips(&new.root)[0]);
+        assert_eq!(info[0]["codec_name"], "av1");
+        assert_eq!(info[0]["nb_read_packets"], "240");
+        assert_eq!(info[1]["codec_name"], "aac");
         tx.send(Action::Fault).unwrap();
         wait(&|s| s.phase == Phase::Starting);
         wait(&|s| s.phase == Phase::Recording && s.seconds >= 10);
@@ -533,7 +539,15 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(clips(&first).len(), 1);
         // Four captures ran. Only the change from 60 to 30 fps needs a second file.
-        assert_eq!(clips(&new.root).len(), 2);
+        let parts = clips(&new.root);
+        assert_eq!(parts.len(), 2);
+        // Some players ignore gaps in the sound and would drift away from the picture at each join.
+        for part in &parts {
+            let sound = &streams(part)[1];
+            let number = |key: &str| sound[key].as_str().unwrap().parse::<f64>().unwrap();
+            let gaps = number("duration") - number("nb_read_packets") * 1024.0 / 48000.0;
+            assert!(gaps.abs() < 0.01, "{gaps} seconds of gaps");
+        }
         for root in [&first, &new.root] {
             assert_eq!(fs::read_dir(root.join(".rustclipper")).unwrap().count(), 0);
         }
