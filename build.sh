@@ -44,14 +44,16 @@ target=$(cargo metadata --locked --no-deps --format-version 1 | sed -E 's/.*"tar
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 app=$HOME/.local/bin/RustClipper
 install -Dm755 "$target/release/RustClipper" "$app"
-install -Dm644 assets/RustClipper.png "$data/icons/hicolor/256x256/apps/$id.png"
-mkdir -p "$data/applications"
+icons=$data/icons/hicolor/256x256/apps
+mkdir -p "$icons" "$data/applications"
+# The Windows icon is one PNG after a 22-byte header.
+tail -c +23 assets/RustClipper.ico > "$icons/$id.png"
 cat > "$data/applications/$id.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=RustClipper
 Comment=Desktop replay controls
-Exec="$app" --settings
+Exec="$app"
 Icon=$id
 Categories=AudioVideo;Recorder;
 StartupNotify=false

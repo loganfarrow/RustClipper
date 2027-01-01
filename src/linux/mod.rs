@@ -1,7 +1,8 @@
-//! Linux process lifetime, disk space and desktop integration.
+//! Linux calls: processes, files, folders and autostart.
 pub mod audio;
 pub mod capture;
 mod portal;
+pub use portal::pick_folder;
 mod shortcuts;
 pub mod ui;
 
@@ -26,11 +27,7 @@ use std::{
 pub const APP_ID: &str = "io.github.loganfarrow.RustClipper";
 
 pub fn init() {
-    if wayland() {
-        // Older portals have no registry and identify the app on their own, so failure is fine.
-        let app = async { ashpd::register_host_app(APP_ID.try_into()?).await };
-        let _ = wait(Duration::from_secs(3), app);
-    }
+    ui::catch_signals();
 }
 pub fn wayland() -> bool {
     env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -58,12 +55,12 @@ fn runtime_dir() -> PathBuf {
         .filter(|p| p.is_dir())
         .unwrap_or_else(state_dir)
 }
-pub fn default_root() -> PathBuf {
+pub fn videos() -> Result<PathBuf> {
     let dirs = fs::read_to_string(xdg("XDG_CONFIG_HOME", ".config").join("user-dirs.dirs"));
-    videos(&dirs.unwrap_or_default(), &home()).join("RustClipper")
+    Ok(videos_in(&dirs.unwrap_or_default(), &home()))
 }
 /// Desktops translate folder names, so ask for the real Videos folder.
-fn videos(user_dirs: &str, home: &Path) -> PathBuf {
+fn videos_in(user_dirs: &str, home: &Path) -> PathBuf {
     user_dirs
         .lines()
         .find_map(|l| l.trim().strip_prefix("XDG_VIDEOS_DIR="))
@@ -85,7 +82,7 @@ fn find(tool: &str) -> Option<PathBuf> {
         .find(|p| p.is_absolute() && p.is_file())
 }
 /// New folders are readable only by this user. Existing permissions are left alone.
-pub fn private_dir(path: &Path) -> io::Result<()> {
+pub fn create_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -127,21 +124,20 @@ pub fn open(path: &Path) {
         Err(e) => crate::log(format!("Opening {}: {e}", path.display())),
     }
 }
-pub fn free(path: &Path) -> u64 {
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-        return 0;
-    };
+pub fn free(path: &Path) -> Result<u64> {
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     unsafe {
         let mut info: libc::statvfs = std::mem::zeroed();
-        if libc::statvfs(path.as_ptr(), &mut info) != 0 {
-            return 0;
+        if libc::statvfs(name.as_ptr(), &mut info) != 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("Checking free space on {}", path.display()));
         }
-        info.f_bavail as u64 * info.f_frsize as u64
+        Ok(info.f_bavail as u64 * info.f_frsize as u64)
     }
 }
-/// Holds the single-instance lock. The kernel releases it even after a crash.
-pub struct Handle(#[allow(dead_code)] Option<fs::File>);
-pub fn instance() -> Result<Option<Handle>> {
+/// Returns None when RustClipper is already running, or when this copy only came to control it.
+/// The kernel releases the lock even after a crash.
+pub fn instance() -> Result<Option<fs::File>> {
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -149,17 +145,16 @@ pub fn instance() -> Result<Option<Handle>> {
         .open(runtime_dir().join("RustClipper.lock"))
         .context("Opening the instance lock")?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(Handle(Some(file)))),
+        Ok(()) => Ok((!ui::only_controls()).then_some(file)),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
-/// Media processes get SIGKILL if the thread that started them ends, even after a crash.
-pub fn command(exe: &Path) -> Command {
+/// Start a process that gets SIGKILL if the thread that started it ends, even after a crash.
+pub fn spawn(cmd: &mut Command) -> Result<Child> {
     let parent = std::process::id();
-    let mut c = Command::new(exe);
     unsafe {
-        c.pre_exec(move || {
+        cmd.pre_exec(move || {
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -170,11 +165,39 @@ pub fn command(exe: &Path) -> Command {
             Ok(())
         });
     }
-    c
+    cmd.spawn()
+        .with_context(|| format!("Starting {}", cmd.get_program().display()))
 }
-/// `command` already ties the process to this one.
-pub fn bind(_p: &mut Child) -> Result<Handle> {
-    Ok(Handle(None))
+/// What the menu calls this setting.
+pub const AUTOSTART: &str = "Start at sign-in";
+fn autostart_file() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config").join(format!("autostart/{APP_ID}.desktop"))
+}
+pub fn starts_at_sign_in() -> bool {
+    autostart_file().is_file()
+}
+pub fn start_at_sign_in(on: bool) -> Result<()> {
+    let file = autostart_file();
+    if on {
+        let exe = env::current_exe()?;
+        fs::create_dir_all(file.parent().context("Autostart folder")?)
+            .and_then(|()| fs::write(&file, autostart_entry(&exe.display().to_string())))
+    } else {
+        fs::remove_file(&file)
+    }
+    .with_context(|| format!("Changing {}", file.display()))
+}
+fn autostart_entry(exe: &str) -> String {
+    // Quoted commands escape these twice: once for the command and once for the file.
+    let exe = ['\\', '"', '`', '$']
+        .iter()
+        .fold(exe.replace('%', "%%"), |s, c| {
+            s.replace(*c, &format!("\\{c}"))
+        })
+        .replace('\\', r"\\");
+    format!(
+        "[Desktop Entry]\nType=Application\nName=RustClipper\nExec=\"{exe}\" --startup\nIcon={APP_ID}\n"
+    )
 }
 /// Monotonic clock in 100 ns units.
 pub fn ticks() -> u64 {
@@ -215,30 +238,33 @@ mod tests {
     fn videos_folder_follows_the_desktop() {
         let home = Path::new("/home/me");
         let dirs = "# comment\nXDG_MUSIC_DIR=\"$HOME/Musik\"\nXDG_VIDEOS_DIR=\"$HOME/Vidéos\"\n";
-        assert_eq!(videos(dirs, home), home.join("Vidéos"));
+        assert_eq!(videos_in(dirs, home), home.join("Vidéos"));
         assert_eq!(
-            videos("XDG_VIDEOS_DIR=\"/mnt/v\"", home),
+            videos_in("XDG_VIDEOS_DIR=\"/mnt/v\"", home),
             Path::new("/mnt/v")
         );
         assert_eq!(
-            videos("XDG_VIDEOS_DIR=\"$HOME/\"", home),
+            videos_in("XDG_VIDEOS_DIR=\"$HOME/\"", home),
             home.join("Videos")
         );
-        assert_eq!(videos("", home), home.join("Videos"));
+        assert_eq!(videos_in("", home), home.join("Videos"));
     }
     #[test]
     fn media_processes_die_with_their_thread() {
-        let mut child = thread::spawn(|| {
-            command(Path::new("/bin/sleep"))
-                .arg("30")
-                .spawn()
-                .expect("sleep")
-        })
-        .join()
-        .unwrap();
+        let mut child =
+            thread::spawn(|| spawn(Command::new("/bin/sleep").arg("30")).expect("sleep"))
+                .join()
+                .unwrap();
         let start = Instant::now();
         child.wait().unwrap();
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    #[test]
+    fn autostart_quotes_unusual_paths() {
+        let entry = autostart_entry("/home/me/.local/bin/RustClipper");
+        assert!(entry.contains("\nExec=\"/home/me/.local/bin/RustClipper\" --startup\n"));
+        let entry = autostart_entry(r"/a b/$c/100%/\d");
+        assert!(entry.contains(r#"Exec="/a b/\\$c/100%%/\\\\d" --startup"#));
     }
     #[test]
     fn waiting_gives_up() {

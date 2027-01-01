@@ -6,8 +6,8 @@ mod engine;
 mod replay;
 mod ui;
 
-// Each system folder provides the same small interface: process and disk helpers here,
-// plus audio::{Host, Input}, capture::{Screen, Source} and ui::{run, signal}.
+// Each system folder provides the same interface: process, file and desktop calls here,
+// audio::{Host, Input}, capture::Screen and ui::{run, open_running}.
 #[cfg(target_os = "linux")]
 #[path = "linux/mod.rs"]
 mod os;
@@ -17,7 +17,7 @@ mod os;
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("RustClipper supports Windows and Linux");
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -36,6 +36,7 @@ struct Settings {
     height: u32,
     fps: u32,
     quality: u32,
+    /// Clips land here. The rolling buffer lives in a subfolder.
     root: PathBuf,
     ffmpeg: PathBuf,
 }
@@ -48,7 +49,7 @@ impl Default for Settings {
             height: 2160,
             fps: 60,
             quality: 25,
-            root: os::default_root(),
+            root: os::videos().unwrap_or_default().join("RustClipper"),
             ffmpeg: os::default_ffmpeg(),
         }
     }
@@ -80,8 +81,9 @@ impl Settings {
         fs::rename(tmp, Self::file())?;
         Ok(())
     }
-    fn clips(&self) -> PathBuf {
-        self.root.join("Clips")
+    /// Rolling video pieces and unfinished saves. Everything in here belongs to RustClipper.
+    fn buffer(&self) -> PathBuf {
+        self.root.join(".rustclipper")
     }
     fn screen(&self) -> String {
         format!("{}p  /  {} fps", self.height, self.fps)
@@ -110,15 +112,23 @@ fn log(s: impl AsRef<str>) {
         let _ = writeln!(f, "{}  {}", os::stamp(), s.as_ref());
     }
 }
+/// The tray shows these names as they are written here.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Starting,
+    Recording,
+    Retrying,
+    Paused,
+}
 #[derive(Default, Clone)]
 struct Status {
-    phase: &'static str,
-    detail: String,
+    phase: Phase,
+    problem: Option<String>,
     seconds: u32,
     bytes: u64,
     mic_live: bool,
     sound: bool,
-    last_save: Option<PathBuf>,
     notice: Option<(bool, String)>,
     saving: bool,
 }
@@ -129,47 +139,28 @@ fn notify(shared: &Shared, ok: bool, msg: String) {
 }
 enum Action {
     Apply(Settings),
-    Save(u32),
+    /// Save this many seconds, or everything still buffered.
+    Save(Option<u32>),
     Quit,
     #[cfg(test)]
     Fault,
 }
 fn run() -> Result<()> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let arg = args.first().map(String::as_str).unwrap_or("");
-    os::private_dir(state_dir())?;
-    os::private_dir(&os::config_dir())?;
+    os::create_dir(state_dir())?;
+    os::create_dir(&os::config_dir())?;
+    os::init();
     let Some(_guard) = os::instance()? else {
-        os::ui::signal(arg);
+        os::ui::open_running();
         return Ok(());
     };
-    if matches!(arg, "--quit" | "--pause" | "--save") {
-        return Ok(());
-    }
-    os::init();
-    let mut settings = Settings::load().context("Loading RustClipper settings")?;
-    if arg == "--start" {
-        settings.active = true;
-        settings.save()?;
-    }
-    let status = Arc::new(Mutex::new(Status {
-        phase: if settings.active {
-            "Starting"
-        } else {
-            "Paused"
-        },
-        ..Default::default()
-    }));
+    let settings = Settings::load().context("Loading RustClipper settings")?;
+    let status = Shared::default();
     let (tx, rx) = mpsc::channel();
-    let engine_settings = settings.clone();
-    let shared = status.clone();
-    let worker = std::thread::spawn(move || engine::run(engine_settings, shared, rx));
-    let res = os::ui::run(
-        settings,
-        status,
-        tx.clone(),
-        arg.is_empty() || arg == "--settings",
-    );
+    let (cfg, shared) = (settings.clone(), status.clone());
+    let worker = std::thread::spawn(move || engine::run(cfg, shared, rx));
+    // Open the menu unless the app was started at sign-in.
+    let show = env::args().nth(1).as_deref() != Some("--startup");
+    let res = os::ui::run(settings, status, tx.clone(), show);
     let _ = tx.send(Action::Quit);
     let _ = worker.join();
     res

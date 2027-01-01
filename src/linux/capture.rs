@@ -1,16 +1,21 @@
 //! Screen capture. X11 uses FFmpeg directly. Wayland asks the desktop for a PipeWire stream.
 use super::portal::Portal;
-use crate::{Result, Settings, engine::log_errors, now_ms, os};
+use crate::{
+    Result, Settings,
+    engine::{Source, Video, args, fit, log_errors},
+    now_ms, os,
+};
 use anyhow::{Context, bail};
 use std::{
     env,
-    io::PipeReader,
+    io::{BufRead, BufReader, PipeReader},
     os::{
-        fd::{AsRawFd, RawFd},
+        fd::{AsRawFd, OwnedFd, RawFd},
         unix::process::CommandExt,
     },
-    path::Path,
     process::{Child, Command, Stdio},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -19,150 +24,99 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-/// Frames the encoder holds before writing them.
-///
 /// FFmpeg pauses whichever input is ahead. A paused screen loses frames, so finished video has to
-/// trail finished audio: this delay must stay longer than `audio::LAG` plus one AAC packet.
-pub const DELAY: u32 = 10;
-/// Seconds allowed before the first finished segment. CUDA compiles its scaler on first use.
-pub const FIRST_SEGMENT: u64 = 30;
+/// trail finished audio. This delay, in frames, must stay longer than `audio::LAG` plus one AAC
+/// packet.
+///
+/// AAC puts one empty packet before the sound. Trimming as much keeps every piece exactly two
+/// seconds long. FFmpeg 6.1 cannot join them otherwise.
+pub const ENCODER: &[&str] = &[
+    "-surfaces",
+    "14",
+    "-delay",
+    "10",
+    "-af",
+    "atrim=start_sample=1024",
+];
 
-pub enum View {
-    Ready,
-    /// The display changed size or moved. Start a new recording session.
-    Changed,
-    /// Nothing to record until the user or the desktop acts.
-    Waiting(String),
+pub struct Screen {
+    kind: Kind,
+    clock: i128,
 }
-/// The screen being recorded. It outlives encoder restarts, so Wayland asks only once.
-pub enum Screen {
+enum Kind {
     X11(Box<Monitor>),
-    Wayland(Portal),
+    Wayland(Box<SharedScreen>),
 }
 impl Screen {
     pub fn new() -> Self {
-        if super::wayland() {
-            Self::Wayland(Portal::default())
+        let kind = if super::wayland() {
+            Kind::Wayland(Box::default())
         } else {
-            Self::X11(Box::default())
-        }
+            Kind::X11(Box::default())
+        };
+        Self { kind, clock: 0 }
     }
-    pub fn poll(&mut self) -> View {
-        match self {
-            Self::X11(m) => m.poll(),
-            Self::Wayland(p) => p.poll(),
-        }
-    }
-    /// Stop sharing while paused, so the desktop's recording indicator turns off.
-    pub fn release(&mut self) {
-        match self {
-            Self::X11(m) => **m = Monitor::default(),
-            Self::Wayland(p) => p.release(),
-        }
-    }
-    /// Returns whether to try the other conversion method next. On Wayland the shared screen
-    /// itself may be gone, so ask for it again before blaming the GPU.
-    pub fn reconnect(&mut self, failures: u32) -> bool {
-        self.release();
-        matches!(self, Self::X11(_)) || failures.is_multiple_of(4)
-    }
-    /// `fallback` scales and converts on the CPU instead of the GPU.
-    pub fn open(&mut self, s: &Settings, fallback: bool, epoch: u64) -> Result<Source> {
-        match self {
-            Self::X11(m) => m.open(s, fallback, epoch),
-            Self::Wayland(p) => {
-                let (node, size) = p.stream()?;
-                stream(s, fallback, epoch, p.remote()?, node, size)
-            }
-        }
-    }
-}
-/// FFmpeg arguments for one recording session, plus the process feeding it on Wayland.
-pub struct Source {
-    pub global: Vec<String>,
-    pub video: Vec<String>,
-    pub filter: String,
-    pub name: &'static str,
-    clock: i128,
-    feeder: Option<Child>,
-    pipe: Option<PipeReader>,
 }
 /// Video uses wall-clock times and audio a clock that stops during sleep. Returns the distance
 /// between them in milliseconds, which only changes after a suspend or a clock correction.
 fn clock() -> i128 {
     now_ms() as i128 - os::ticks() as i128 / 10_000
 }
-impl Source {
-    pub fn attach(&self, cmd: &mut Command) {
-        if let Some(pipe) = &self.pipe {
-            inherit(cmd, pipe.as_raw_fd());
+impl Source for Screen {
+    fn blocked(&mut self) -> Option<String> {
+        match &mut self.kind {
+            Kind::X11(m) => m.blocked(),
+            Kind::Wayland(w) => w.portal.poll(),
         }
     }
-    /// FFmpeg has its own copy of the pipe now. Close ours so either side notices an exit.
-    pub fn attached(&mut self) {
-        self.pipe = None;
+    fn open(&mut self, s: &Settings, epoch: u64) -> Result<Video> {
+        self.clock = clock();
+        let (input, filter, size) = match &mut self.kind {
+            Kind::X11(m) => m.open(s)?,
+            Kind::Wayland(w) => w.open(s)?,
+        };
+        // Frames carry the time they were captured. Place them on the audio timeline, which starts
+        // at `epoch`, then hold the first frame back to zero so both streams start together.
+        let fps = s.fps;
+        let filter =
+            format!("[1:v]setpts='PTS-{epoch}/1000/TB'{filter},fps=fps={fps}:start_time=0[v]");
+        Ok(Video {
+            options: args(["-copyts", "-init_hw_device", "cuda"]),
+            input,
+            // CUDA can spend several seconds compiling its scaler the first time.
+            patience: if filter.contains("scale_cuda") {
+                30
+            } else {
+                10
+            },
+            filter,
+            size,
+        })
     }
-    pub fn check(&mut self) -> Result<()> {
+    fn check(&mut self) -> Result<()> {
         if clock().abs_diff(self.clock) > 200 {
             bail!("The system slept or changed its clock")
         }
-        if let Some(c) = &mut self.feeder
-            && let Some(exit) = c.try_wait()?
-        {
-            bail!("Screen stream ended ({exit})")
-        }
-        Ok(())
-    }
-}
-impl Drop for Source {
-    fn drop(&mut self) {
-        if let Some(mut c) = self.feeder.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+        match &mut self.kind {
+            Kind::X11(m) => m.check(),
+            Kind::Wayland(w) => w.check(),
         }
     }
-}
-/// Let a child keep one descriptor open under the same number.
-fn inherit(cmd: &mut Command, fd: RawFd) {
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    fn failed(&mut self, times: u32) {
+        if let Kind::Wayland(w) = &mut self.kind {
+            w.failed(times)
+        }
+    }
+    fn release(&mut self) {
+        if let Kind::Wayland(w) = &mut self.kind {
+            // The desktop's recording indicator turns off too.
+            w.feeder = None;
+            w.portal.release();
+        }
     }
 }
-/// Capture timestamps are wall-clock times. Keep them so the filter can use them.
-fn global(fallback: bool) -> Vec<String> {
-    let mut list = args(["-copyts"]);
-    if !fallback {
-        list.extend(args(["-init_hw_device", "cuda"]));
-    }
-    list
-}
-fn args<const N: usize>(list: [&str; N]) -> Vec<String> {
-    list.map(String::from).into()
-}
-/// Frames carry their capture time. Place them on the audio timeline, which starts at `epoch`,
-/// then hold the first frame back to zero so both streams start together.
-fn on_timeline(epoch: u64) -> String {
-    format!("setpts='PTS-{epoch}/1000/TB'")
-}
-fn cfr(fps: u32) -> String {
-    format!("fps=fps={fps}:start_time=0")
-}
-/// Largest even size inside `limit` with the shape of `size`.
-fn fit(size: (u32, u32), limit: (u32, u32)) -> (u32, u32) {
-    let (w, h) = (size.0.max(1) as u64, size.1.max(1) as u64);
-    let (mw, mh) = (limit.0 as u64, limit.1 as u64);
-    let (w, h) = if w * mh > h * mw {
-        (mw, h * mw / w)
-    } else {
-        (w * mh / h, mh)
-    };
-    ((w as u32).max(2) & !1, (h as u32).max(2) & !1)
-}
+/// FFmpeg's input arguments, the filter that prepares its frames, and the recording's size.
+type Input = (Vec<String>, String, (u32, u32));
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Area {
@@ -173,34 +127,34 @@ struct Area {
 }
 /// The primary X11 monitor.
 #[derive(Default)]
-pub struct Monitor {
+struct Monitor {
     conn: Option<(RustConnection, u32)>,
     area: Option<Area>,
     checked: Option<Instant>,
 }
 impl Monitor {
-    fn poll(&mut self) -> View {
-        if self
-            .checked
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
-        {
-            return View::Ready;
-        }
+    fn blocked(&mut self) -> Option<String> {
         match self.measure() {
             Ok(area) => {
+                self.area = Some(area);
                 self.checked = Some(Instant::now());
-                let old = self.area.replace(area);
-                if old.is_some_and(|old| old != area) {
-                    View::Changed
-                } else {
-                    View::Ready
-                }
+                None
             }
             Err(e) => {
                 *self = Self::default();
-                View::Waiting(format!("X11 display unavailable: {e:#}"))
+                Some(format!("X11 display unavailable: {e:#}"))
             }
         }
+    }
+    fn check(&mut self) -> Result<()> {
+        if self.checked.is_some_and(|t| t.elapsed().as_secs() < 2) {
+            return Ok(());
+        }
+        self.checked = Some(Instant::now());
+        if Some(self.measure()?) != self.area {
+            bail!("The display changed")
+        }
+        Ok(())
     }
     fn measure(&mut self) -> Result<Area> {
         let (conn, root) = match &self.conn {
@@ -230,14 +184,14 @@ impl Monitor {
             h: g.height.into(),
         })
     }
-    fn open(&self, s: &Settings, fallback: bool, epoch: u64) -> Result<Source> {
+    fn open(&self, s: &Settings) -> Result<Input> {
         let area = self.area.context("No X11 display")?;
-        let (w, h) = (area.w & !1, area.h & !1);
-        let mut video = args(["-f", "x11grab", "-framerate"]);
-        video.extend([
+        let screen = (area.w & !1, area.h & !1);
+        let mut input = args(["-f", "x11grab", "-framerate"]);
+        input.extend([
             s.fps.to_string(),
             "-video_size".into(),
-            format!("{w}x{h}"),
+            format!("{}x{}", screen.0, screen.1),
             "-grab_x".into(),
             area.x.to_string(),
             "-grab_y".into(),
@@ -245,168 +199,215 @@ impl Monitor {
             "-i".into(),
             env::var("DISPLAY").context("DISPLAY is not set")?,
         ]);
-        Ok(Source {
-            global: global(fallback),
-            video,
-            filter: x11_filter(s, fallback, epoch, (w, h)),
-            name: if fallback {
-                "X11 capture, CPU scaling"
-            } else {
-                "X11 capture"
-            },
-            clock: clock(),
-            feeder: None,
-            pipe: None,
-        })
+        let size = fit(s, screen);
+        Ok((input, upload(screen, size), size))
     }
 }
-fn x11_filter(s: &Settings, fallback: bool, epoch: u64, size: (u32, u32)) -> String {
-    let (w, h) = (s.height * 16 / 9, s.height);
-    let inside = fit(size, (w, h));
-    let scale = if fallback {
-        format!(
-            ",scale={}:{}:out_color_matrix=bt709:out_range=tv,format=nv12,pad={w}:{h}:-1:-1,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
-            inside.0, inside.1
-        )
-    } else if size == (w, h) {
-        // NVENC converts the desktop's own pixels. Uploading first keeps its queue out of RAM.
+/// NVENC converts the desktop's own pixels. Uploading first keeps its queue out of RAM.
+fn upload(screen: (u32, u32), size: (u32, u32)) -> String {
+    if size == screen {
         ",hwupload_cuda".into()
-    } else if inside == (w, h) {
-        format!(",hwupload_cuda,scale_cuda={w}:{h}")
     } else {
-        // Add black bars first. The result has the shape of the recording.
-        let (pw, ph) = if size.0 * h > size.1 * w {
-            (size.0, (size.0 * h).div_ceil(w).next_multiple_of(2))
-        } else {
-            ((size.1 * w).div_ceil(h).next_multiple_of(2), size.1)
-        };
-        format!(",pad={pw}:{ph}:-1:-1,hwupload_cuda,scale_cuda={w}:{h}")
-    };
-    format!("[1:v]{}{scale},{}[v]", on_timeline(epoch), cfr(s.fps))
+        format!(",hwupload_cuda,scale_cuda={}:{}", size.0, size.1)
+    }
 }
 
-/// GStreamer reads the PipeWire stream, converts it to NV12 and pipes raw frames to FFmpeg.
-fn stream(
-    s: &Settings,
-    fallback: bool,
-    epoch: u64,
-    remote: std::os::fd::OwnedFd,
-    node: u32,
-    size: Option<(u32, u32)>,
-) -> Result<Source> {
-    let (w, h) = (s.height * 16 / 9, s.height);
-    let (iw, ih) = fit(size.unwrap_or((w, h)), (w, h));
-    let (pipe, out) = std::io::pipe()?;
-    // Room for more than one page run of a 4K frame. Smaller limits still work.
-    unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
-    let convert = if fallback {
-        format!(
-            "videoconvertscale add-borders=false ! video/x-raw,format=NV12,width={iw},height={ih},pixel-aspect-ratio=1/1"
-        )
-    } else {
-        format!(
-            "glupload ! glcolorconvert ! glcolorscale ! video/x-raw(memory:GLMemory),format=RGBA,width={iw},height={ih},pixel-aspect-ratio=1/1 ! glcolorconvert ! video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709 ! gldownload ! video/x-raw,format=NV12"
-        )
-    };
-    // Desktops send frames only when something changes. Repeat the last one in between.
-    // A fixed rate also keeps fast monitors from sending more than the recording needs.
-    let pipeline = format!(
-        "pipewiresrc fd={} path={node} do-timestamp=true keepalive-time={} ! videorate skip-to-first=true ! video/x-raw(ANY),framerate={}/1 ! {convert} ! queue max-size-buffers=2 leaky=downstream ! fdsink fd={} sync=false",
-        remote.as_raw_fd(),
-        1000 / s.fps,
-        s.fps,
-        out.as_raw_fd()
-    );
-    let mut cmd = os::command(Path::new("gst-launch-1.0"));
-    cmd.arg("-q")
-        .args(pipeline.split(' '))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    inherit(&mut cmd, remote.as_raw_fd());
-    inherit(&mut cmd, out.as_raw_fd());
-    let mut feeder = cmd
-        .spawn()
-        .context("Starting gst-launch-1.0. Install the GStreamer tools")?;
-    if let Some(stderr) = feeder.stderr.take() {
-        log_errors("GStreamer", stderr);
-    }
-    let mut video = args([
-        "-use_wallclock_as_timestamps",
-        "1",
-        "-f",
-        "rawvideo",
-        "-pixel_format",
-        "nv12",
-        // Only sets the clock to milliseconds. Arrival times decide the real rate.
-        "-framerate",
-        "1000",
-        "-color_range",
-        "tv",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-video_size",
-    ]);
-    video.extend([
-        format!("{iw}x{ih}"),
-        "-i".into(),
-        format!("pipe:{}", pipe.as_raw_fd()),
-    ]);
-    let mut finish = String::new();
-    if (iw, ih) != (w, h) {
-        finish += &format!(",pad={w}:{h}:-1:-1");
-    }
-    if !fallback {
-        finish += ",hwupload_cuda";
-    }
-    Ok(Source {
-        global: global(fallback),
-        video,
-        filter: format!("[1:v]{}{finish},{}[v]", on_timeline(epoch), cfr(s.fps)),
-        name: if fallback {
-            "PipeWire capture, CPU scaling"
+/// A screen shared through the desktop portal. It outlives each capture, so the desktop asks once.
+#[derive(Default)]
+struct SharedScreen {
+    portal: Portal,
+    feeder: Option<Feeder>,
+    /// Scale and convert on the CPU instead of with OpenGL.
+    cpu: bool,
+}
+impl SharedScreen {
+    /// GStreamer reads the PipeWire stream, converts it to NV12 and pipes raw frames to FFmpeg.
+    fn open(&mut self, s: &Settings) -> Result<Input> {
+        self.feeder = None;
+        let screen = self.measure()?;
+        let (w, h) = fit(s, screen);
+        let (pipe, out) = std::io::pipe()?;
+        // Room for more than one page run of a 4K frame. Smaller limits still work.
+        unsafe { libc::fcntl(out.as_raw_fd(), libc::F_SETPIPE_SZ, 1 << 20) };
+        let convert = if self.cpu {
+            format!(
+                "videoconvertscale add-borders=false ! video/x-raw,format=NV12,width={w},height={h},pixel-aspect-ratio=1/1"
+            )
         } else {
-            "PipeWire capture"
-        },
-        clock: clock(),
-        feeder: Some(feeder),
-        pipe: Some(pipe),
-    })
+            format!(
+                "glupload ! glcolorconvert ! glcolorscale ! video/x-raw(memory:GLMemory),format=RGBA,width={w},height={h},pixel-aspect-ratio=1/1 ! glcolorconvert ! video/x-raw(memory:GLMemory),format=NV12,colorimetry=bt709 ! gldownload ! video/x-raw,format=NV12"
+            )
+        };
+        // Desktops send frames only when something changes. Repeat the last one in between.
+        // A fixed rate also keeps fast monitors from sending more than the recording needs.
+        let (child, sizes) = self.pipeline(
+            &format!(
+                "do-timestamp=true keepalive-time={} ! videorate skip-to-first=true ! video/x-raw(ANY),framerate={}/1 ! {convert} ! queue max-size-buffers=2 leaky=downstream ! fdsink fd={} sync=false",
+                1000 / s.fps,
+                s.fps,
+                out.as_raw_fd()
+            ),
+            Some(out.as_raw_fd()),
+        )?;
+        // FFmpeg starts next and needs this end of the pipe under the same number.
+        unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFD, 0) };
+        let mut input = args(["-use_wallclock_as_timestamps", "1", "-f", "rawvideo"]);
+        input.extend(args(["-pixel_format", "nv12", "-color_range", "tv"]));
+        input.extend(args(["-colorspace", "bt709", "-color_trc", "bt709"]));
+        // The rate only sets the clock to milliseconds. Arrival times decide the real one.
+        input.extend(args(["-color_primaries", "bt709", "-framerate", "1000"]));
+        input.extend([
+            "-video_size".into(),
+            format!("{w}x{h}"),
+            "-i".into(),
+            format!("pipe:{}", pipe.as_raw_fd()),
+        ]);
+        self.feeder = Some(Feeder {
+            child,
+            pipe: Some(pipe),
+            screen,
+            sizes,
+        });
+        Ok((input, ",hwupload_cuda".into(), (w, h)))
+    }
+    /// The portal only reports the size in scaled desktop units. Ask the stream for its pixels.
+    fn measure(&mut self) -> Result<(u32, u32)> {
+        // Plain memory works everywhere, with or without the GPU.
+        let (mut child, sizes) = self.pipeline("! video/x-raw ! fakesink", None)?;
+        let size = sizes.recv_timeout(Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+        let Ok((w, h)) = size else {
+            // This share is dead. Ask the desktop for a new one.
+            self.portal.release();
+            bail!("The shared screen sent no picture")
+        };
+        Ok((w & !1, h & !1))
+    }
+    /// Start GStreamer on the shared screen. Also returns the screen's size whenever it changes.
+    fn pipeline(
+        &mut self,
+        rest: &str,
+        out: Option<RawFd>,
+    ) -> Result<(Child, mpsc::Receiver<(u32, u32)>)> {
+        let (remote, node): (OwnedFd, u32) = self.portal.stream()?;
+        let mut cmd = Command::new("gst-launch-1.0");
+        cmd.arg("-v")
+            .args(format!("pipewiresrc name=screen fd={}", remote.as_raw_fd()).split(' '))
+            .args(format!("path={node} {rest}").split(' '))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        inherit(&mut cmd, remote.as_raw_fd());
+        if let Some(out) = out {
+            inherit(&mut cmd, out);
+        }
+        let mut child = os::spawn(&mut cmd).context("Install the GStreamer tools")?;
+        let (tx, sizes) = mpsc::channel();
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        log_errors("GStreamer", stderr);
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(size) = caps_size(&line) {
+                    let _ = tx.send(size);
+                }
+            }
+        });
+        Ok((child, sizes))
+    }
+    fn check(&mut self) -> Result<()> {
+        if let Some(why) = self.portal.poll() {
+            bail!(why)
+        }
+        let feeder = self.feeder.as_mut().context("No screen stream")?;
+        // FFmpeg has its own copy by now. Close ours so GStreamer notices when FFmpeg exits.
+        feeder.pipe = None;
+        if let Some(exit) = feeder.child.try_wait()? {
+            bail!("Screen stream ended ({exit})")
+        }
+        for (w, h) in feeder.sizes.try_iter() {
+            if (w & !1, h & !1) != feeder.screen {
+                bail!("The display changed")
+            }
+        }
+        Ok(())
+    }
+    /// The shared screen itself may be gone, so ask for it again before blaming the GPU.
+    fn failed(&mut self, times: u32) {
+        self.feeder = None;
+        if times >= 2 {
+            self.portal.release();
+        }
+        if times.is_multiple_of(4) {
+            self.cpu = !self.cpu;
+        }
+    }
+}
+struct Feeder {
+    child: Child,
+    pipe: Option<PipeReader>,
+    /// The shared screen's size in pixels when this capture started.
+    screen: (u32, u32),
+    sizes: mpsc::Receiver<(u32, u32)>,
+}
+impl Drop for Feeder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+/// Let a child keep one descriptor open under the same number.
+fn inherit(cmd: &mut Command, fd: RawFd) {
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+/// Read the screen's size from the format that `gst-launch-1.0 -v` prints for it.
+fn caps_size(line: &str) -> Option<(u32, u32)> {
+    let (_, caps) = line.split_once("GstPipeWireSrc:screen.GstPad:src: caps = ")?;
+    let field = |name| {
+        let (_, rest) = caps.split_once(name)?;
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse().ok().filter(|&n| n > 1)
+    };
+    Some((field(" width=(int)")?, field(" height=(int)")?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn screens_keep_their_shape() {
-        assert_eq!(fit((2560, 1440), (3840, 2160)), (3840, 2160));
-        assert_eq!(fit((3440, 1440), (1920, 1080)), (1920, 802));
-        assert_eq!(fit((1920, 1200), (1920, 1080)), (1728, 1080));
-        assert_eq!(fit((1080, 1920), (1920, 1080)), (606, 1080));
-        assert_eq!(fit((1366, 768), (1920, 1080)), (1920, 1078));
-    }
-    #[test]
     fn video_finishes_after_audio() {
         let packet = 1024; // One AAC frame.
         let audio = os::audio::LAG + 2 * packet;
-        let video = DELAY as u64 * crate::audio::RATE as u64 / 60;
+        let delay: u64 = ENCODER[3].parse().unwrap();
+        let video = delay * crate::audio::RATE as u64 / 60;
         assert!(video > audio, "FFmpeg would pause the screen");
     }
     #[test]
-    fn native_size_skips_scaling() {
+    fn clips_keep_the_shape_of_the_screen() {
         let s = Settings {
             height: 1440,
             ..Default::default()
         };
-        assert!(!x11_filter(&s, false, 1, (2560, 1440)).contains("scale"));
-        assert!(!x11_filter(&s, false, 1, (3840, 2160)).contains("pad"));
-        let ultrawide = x11_filter(&s, false, 1, (3440, 1440));
-        assert!(ultrawide.contains("pad=3440:1936:-1:-1,hwupload_cuda,scale_cuda=2560:1440"));
-        let tall = x11_filter(&s, false, 1, (1920, 1200));
-        assert!(tall.contains("pad=2134:1200:-1:-1"));
+        assert_eq!(fit(&s, (1920, 1080)), (1920, 1080));
+        assert_eq!(fit(&s, (3840, 1600)), (3456, 1440));
+        assert_eq!(upload((1920, 1080), (1920, 1080)), ",hwupload_cuda");
+        let scaled = upload((3840, 1600), (3456, 1440));
+        assert!(scaled.ends_with(",scale_cuda=3456:1440"));
+    }
+    #[test]
+    fn stream_size_comes_from_the_source_only() {
+        let pad = "/GstPipeline:pipeline0/GstPipeWireSrc:screen.GstPad:src: caps = ";
+        let caps = "video/x-raw, format=(string)BGRx, width=(int)3840, height=(int)2160, max-framerate=(fraction)60/1";
+        assert_eq!(caps_size(&format!("{pad}{caps}")), Some((3840, 2160)));
+        assert_eq!(caps_size(&format!("{pad}video/x-raw(ANY)")), None);
+        let scaled = "/GstPipeline:pipeline0/GstFdSink:fdsink0.GstPad:sink: caps = ";
+        assert_eq!(caps_size(&format!("{scaled}{caps}")), None);
     }
 }

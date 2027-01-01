@@ -3,6 +3,7 @@ name = "RustClipper"
 description = "A Windows and Linux tray recorder with a rolling AV1 replay buffer"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [build-dependencies]
@@ -13,29 +14,21 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Typed COM clients for Windows audio.
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62.2"
 features = [
-    "Win32_Foundation", "Win32_Media_Audio", "Win32_Media_KernelStreaming",
-    "Win32_Media_Multimedia", "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_Audio",
+    "Win32_Security", "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage", "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader", "Win32_System_Performance",
+    "Win32_System_Registry", "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading", "Win32_System_Variant", "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ]
 
-# Small Win32 calls for the tray, job objects and user preferences.
-[target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61.2"
-features = [
-    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
-    "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO",
-    "Win32_System_JobObjects", "Win32_System_LibraryLoader",
-    "Win32_System_Performance",
-    "Win32_System_SystemInformation", "Win32_System_Threading",
-    "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
-]
-
-# Everything below speaks a socket protocol, so no -dev packages are needed.
+# These speak socket protocols, so building needs no -dev packages.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 futures-util = { version = "0.3", default-features = false }
@@ -43,8 +36,8 @@ futures-util = { version = "0.3", default-features = false }
 pulseaudio = "0.3.2"
 # Monitor layout and shortcuts on X11.
 x11rb = { version = "0.14", features = ["randr"] }
-# Screen sharing permission and shortcuts on Wayland.
-ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "global_shortcuts", "screencast"] }
+# The folder picker, and screen sharing and shortcuts on Wayland.
+ashpd = { version = "0.14.3", default-features = false, features = ["async-io", "file_chooser", "global_shortcuts", "screencast"] }
 # Tray icon and notifications.
 ksni = { version = "0.4", default-features = false, features = ["blocking", "zruntime"] }
 zbus = { version = "6", default-features = false, features = ["default-rt", "proxy"] }
@@ -52,3 +45,7 @@ zbus = { version = "6", default-features = false, features = ["default-rt", "pro
 [profile.release]
 strip = true
 lto = "thin"
+
+# It clears a 1 MiB buffer on every read, which cannot keep up with live audio unless optimized.
+[profile.dev.package.pulseaudio]
+opt-level = 3

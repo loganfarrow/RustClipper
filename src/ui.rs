@@ -1,81 +1,30 @@
-//! Controls shared by every system: what the menu says and what each choice does.
+//! What the menu says and what each choice does. Each system draws it in its own way.
 use super::*;
+use std::thread::{self, JoinHandle};
 
-pub const OPEN: usize = 1;
-pub const SAVE: usize = 2;
-pub const PAUSE: usize = 3;
-pub const QUIT: usize = 4;
-pub const MIC: usize = 5;
-pub const CLIPS: usize = 7;
-pub const ALL: usize = 8;
-pub const LOG: usize = 9;
-pub const PAUSE_ONLY: usize = 10;
-pub const RESUME: usize = 11;
-const MINUTES: &[u32] = &[1, 2, 5, 10, 15, 20, 30, 60];
-const SIZES: &[u32] = &[1080, 1440, 2160];
-const QUALITY: &[u32] = &[30, 25, 21];
-const RATE: &[u32] = &[30, 60];
-const SAVE_RECENT: &[u32] = &[30, 60, 120, 300, 600];
-/// Recording, paused, needs attention.
-pub const COLORS: [[u8; 3]; 3] = [[83, 238, 175], [186, 196, 210], [255, 180, 73]];
-
-pub fn command(arg: &str) -> usize {
-    match arg {
-        "--save" => SAVE,
-        "--pause" => PAUSE_ONLY,
-        "--start" => RESUME,
-        "--quit" => QUIT,
-        _ => OPEN,
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    SaveReplay,
+    /// This many seconds, or everything still buffered.
+    Save(Option<u32>),
+    Apply(Settings),
+    OpenClips,
+    ChooseFolder,
+    StartAtSignIn(bool),
+    OpenLog,
+    Quit,
 }
-
-/// One menu row. `hint` is the short value or shortcut shown beside the label.
-#[derive(Debug, PartialEq)]
+/// One line of the menu. Text after a tab is a shortcut or the current value.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     Note(String),
-    Line,
-    Item {
-        id: usize,
-        label: String,
-        hint: String,
-    },
-    /// Options use consecutive ids starting at `base`.
-    Choices {
-        base: usize,
-        label: String,
-        hint: String,
-        current: Option<usize>,
-        options: Vec<String>,
-    },
-    Group {
-        label: String,
-        rows: Vec<Row>,
-    },
+    Divider,
+    Item(String, Command),
+    Check(String, bool, Command),
+    Submenu(String, Vec<Row>),
 }
-fn item(id: usize, label: impl Into<String>, hint: impl Into<String>) -> Row {
-    Row::Item {
-        id,
-        label: label.into(),
-        hint: hint.into(),
-    }
-}
-fn choices(
-    base: usize,
-    label: &str,
-    hint: String,
-    opts: &[u32],
-    current: u32,
-    display: impl Fn(u32) -> String,
-) -> Row {
-    Row::Choices {
-        base,
-        label: label.into(),
-        hint,
-        current: opts.iter().position(|&v| v == current),
-        options: opts.iter().map(|&v| display(v)).collect(),
-    }
-}
-pub fn clock(seconds: u32) -> String {
+
+fn clock(seconds: u32) -> String {
     format!("{:02}:{:02}", seconds / 60, seconds % 60)
 }
 fn mic(s: &Settings, st: &Status) -> &'static str {
@@ -89,204 +38,222 @@ fn mic(s: &Settings, st: &Status) -> &'static str {
         "Connecting"
     }
 }
-/// Index into `COLORS`.
-pub fn color(s: &Settings, st: &Status) -> usize {
+/// The position of the tray icon in this list: recording, paused, waiting.
+pub fn icon(st: &Status) -> usize {
     match st.phase {
-        "Recording" if st.sound && (!s.mic || st.mic_live) => 0,
-        "Paused" => 1,
+        Phase::Recording if st.problem.is_none() => 0,
+        Phase::Paused => 1,
         _ => 2,
     }
 }
 pub fn tip(s: &Settings, st: &Status) -> String {
-    format!(
-        "RustClipper  •  {}  •  {}\nMic {}  •  Desktop audio {}\n{}",
+    let mut tip = format!(
+        "RustClipper  •  {:?}  •  {}\nMic {}  •  Desktop audio {}",
         st.phase,
         clock(st.seconds.min(s.minutes * 60)),
         mic(s, st),
         if st.sound { "live" } else { "off" },
-        if st.saving {
-            "Saving clip…"
-        } else {
-            &st.detail
-        }
-    )
-}
-pub fn menu(s: &Settings, st: &Status, save_key: &str) -> Vec<Row> {
-    let mut rows = vec![
-        Row::Note(format!(
-            "RustClipper    •    {}    {}",
-            st.phase,
-            clock(st.seconds.min(s.minutes * 60))
-        )),
-        Row::Note(format!(
-            "AV1    {}    {:.2} GB buffered",
-            s.screen(),
-            st.bytes as f64 / 1e9
-        )),
-    ];
-    if matches!(st.phase, "Retrying" | "Waiting") || st.detail.contains("unavailable") {
-        rows.push(Row::Note(st.detail.chars().take(78).collect()));
+    );
+    if st.saving {
+        tip += "\nSaving clip…";
+    } else if let Some(problem) = &st.problem {
+        tip += &format!("\n{problem}");
     }
-    let mut recent: Vec<_> = SAVE_RECENT
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| **n <= s.minutes * 60)
-        .map(|(i, &n)| {
-            let label = if n < 60 {
+    tip
+}
+/// `save_key` is empty when no shortcut is available.
+pub fn menu(s: &Settings, st: &Status, save_key: &str) -> Vec<Row> {
+    let length = clock(st.seconds.min(s.minutes * 60));
+    let size = st.bytes as f64 / 1e9;
+    let mut rows = vec![
+        Row::Note(format!("RustClipper    •    {:?}    {length}", st.phase)),
+        Row::Note(format!("AV1    {}    {size:.2} GB buffered", s.screen())),
+    ];
+    if let Some(problem) = &st.problem {
+        rows.push(Row::Note(problem.chars().take(78).collect()));
+    }
+
+    let mut recent = vec![];
+    for n in [30, 60, 120, 300, 600] {
+        if n <= s.minutes * 60 {
+            let text = if n < 60 {
                 format!("Last {n} seconds")
             } else {
                 format!("Last {} min", n / 60)
             };
-            item(100 + i, label, "")
-        })
-        .collect();
-    recent.push(item(ALL, "Everything still buffered", ""));
+            recent.push(Row::Item(text, Command::Save(Some(n))));
+        }
+    }
+    recent.push(Row::Item(
+        "Everything still buffered".into(),
+        Command::Save(None),
+    ));
+    let tab = if save_key.is_empty() { "" } else { "\t" };
     rows.extend([
-        Row::Line,
-        item(SAVE, format!("Save last {} min", s.minutes), save_key),
-        Row::Group {
-            label: "Save a different length".into(),
-            rows: recent,
+        Row::Divider,
+        Row::Item(
+            format!("Save last {} min{tab}{save_key}", s.minutes),
+            Command::SaveReplay,
+        ),
+        Row::Submenu("Save a different length".into(), recent),
+        Row::Item("Open clips folder".into(), Command::OpenClips),
+        Row::Item(
+            format!("Change clips folder…\t{}", s.root.display()),
+            Command::ChooseFolder,
+        ),
+        Row::Divider,
+    ]);
+
+    let toggle = if s.mic { "Mute" } else { "Unmute" };
+    let mut next = s.clone();
+    next.mic = !s.mic;
+    rows.push(Row::Item(
+        format!("{toggle} microphone\t{}", mic(s, st)),
+        Command::Apply(next),
+    ));
+    let toggle = if s.active { "Pause" } else { "Resume" };
+    let mut next = s.clone();
+    next.active = !s.active;
+    rows.push(Row::Item(
+        format!("{toggle} recording"),
+        Command::Apply(next),
+    ));
+    rows.push(Row::Divider);
+
+    let mut choices = |title: &str,
+                       options: &[u32],
+                       field: fn(&mut Settings) -> &mut u32,
+                       label: fn(u32) -> String| {
+        let option = |&v| {
+            let mut next = s.clone();
+            *field(&mut next) = v;
+            Row::Check(label(v), next == *s, Command::Apply(next))
+        };
+        rows.push(Row::Submenu(
+            title.into(),
+            options.iter().map(option).collect(),
+        ));
+    };
+    choices(
+        &format!("Replay length\t{} min", s.minutes),
+        &[1, 2, 5, 10, 15, 20, 30, 60],
+        |s| &mut s.minutes,
+        |v| format!("{v} min"),
+    );
+    choices(
+        &format!("Resolution\t{}p", s.height),
+        &[1080, 1440, 2160],
+        |s| &mut s.height,
+        |v| format!("{v}p"),
+    );
+    choices(
+        &format!("Frame rate\t{} fps", s.fps),
+        &[30, 60],
+        |s| &mut s.fps,
+        |v| format!("{v} fps"),
+    );
+    choices(
+        "Video quality",
+        &[30, 25, 21],
+        |s| &mut s.quality,
+        |v| match v {
+            30 => "Smaller files".into(),
+            25 => "Balanced".into(),
+            _ => "More detail".into(),
         },
-        item(CLIPS, "Open clips folder", ""),
-        Row::Line,
-        item(
-            MIC,
-            format!("{} microphone", if s.mic { "Mute" } else { "Unmute" }),
-            mic(s, st),
-        ),
-        item(
-            PAUSE,
-            if s.active {
-                "Pause recording"
-            } else {
-                "Resume recording"
-            },
-            "",
-        ),
-        Row::Line,
-        choices(
-            20,
-            "Replay length",
-            format!("{} min", s.minutes),
-            MINUTES,
-            s.minutes,
-            |v| format!("{v} min"),
-        ),
-        choices(
-            40,
-            "Resolution",
-            format!("{}p", s.height),
-            SIZES,
-            s.height,
-            |h| format!("{} × {h}", h * 16 / 9),
-        ),
-        choices(
-            50,
-            "Frame rate",
-            format!("{} fps", s.fps),
-            RATE,
-            s.fps,
-            |v| format!("{v} fps"),
-        ),
-        choices(
-            60,
-            "Video quality",
-            String::new(),
-            QUALITY,
-            s.quality,
-            |v| {
-                match v {
-                    30 => "Smaller files",
-                    25 => "Balanced",
-                    _ => "More detail",
-                }
-                .into()
-            },
-        ),
-        Row::Line,
-        item(LOG, "Open recorder log", ""),
-        item(QUIT, "Quit and discard unsaved replay", ""),
+    );
+    let on = os::starts_at_sign_in();
+    rows.extend([
+        Row::Check(os::AUTOSTART.into(), on, Command::StartAtSignIn(!on)),
+        Row::Divider,
+        Row::Item("Open recorder log".into(), Command::OpenLog),
+        Row::Item("Quit and discard unsaved replay".into(), Command::Quit),
     ]);
     rows
-}
-/// Color of one pixel in the 32 × 32 tray icon, or None outside the badge.
-pub fn pixel(x: usize, y: usize, rgb: [u8; 3]) -> Option<[u8; 3]> {
-    let dx = x as f64 - 15.5;
-    let dy = y as f64 - 15.5;
-    let r = (dx * dx + dy * dy).sqrt();
-    if r > 15.5 {
-        return None;
-    }
-    Some(
-        if r < 5.5
-            || (9.0..=12.2).contains(&r) && !(dx < 0.0 && dy < 0.0 && dy > dx * 0.85)
-            || ((5..=12).contains(&x) && (5..=11).contains(&y) && x + y <= 17)
-        {
-            rgb
-        } else {
-            [22, 28, 37]
-        },
-    )
 }
 
 pub struct Controls {
     pub cfg: Settings,
-    pub shared: Shared,
-    pub tx: mpsc::Sender<Action>,
+    shared: Shared,
+    tx: mpsc::Sender<Action>,
+    picker: Option<JoinHandle<Result<Option<PathBuf>>>>,
 }
 impl Controls {
-    pub fn status(&self) -> (Status, Option<(bool, String)>) {
-        let mut g = self.shared.lock().unwrap();
-        let notice = g.notice.take();
-        (g.clone(), notice)
-    }
-    /// Returns false when the app should quit.
-    pub fn dispatch(&mut self, id: usize) -> Result<bool> {
-        let mut next = self.cfg.clone();
-        match id {
-            QUIT => return Ok(false),
-            SAVE | ALL | 100..=104 => {
-                let seconds = match id {
-                    SAVE => next.minutes * 60,
-                    ALL => 0,
-                    _ => SAVE_RECENT[id - 100],
-                };
-                self.tx.send(Action::Save(seconds))?;
-                return Ok(true);
-            }
-            MIC => next.mic = !next.mic,
-            PAUSE => next.active = !next.active,
-            PAUSE_ONLY => next.active = false,
-            RESUME => next.active = true,
-            CLIPS => {
-                fs::create_dir_all(next.clips())?;
-                os::open(&next.clips());
-                return Ok(true);
-            }
-            LOG => {
-                os::open(&state_dir().join("RustClipper.log"));
-                return Ok(true);
-            }
-            20..=27 => next.minutes = MINUTES[id - 20],
-            40..=42 => next.height = SIZES[id - 40],
-            50..=51 => next.fps = RATE[id - 50],
-            60..=62 => next.quality = QUALITY[id - 60],
-            _ => return Ok(true),
+    pub fn new(cfg: Settings, shared: Shared, tx: mpsc::Sender<Action>) -> Self {
+        Self {
+            cfg,
+            shared,
+            tx,
+            picker: None,
         }
-        if next != self.cfg {
-            next.save()?;
-            self.tx.send(Action::Apply(next.clone()))?;
-            self.cfg = next;
-            log(format!(
-                "Settings / {} / {} min / mic {} / active {}",
-                self.cfg.screen(),
-                self.cfg.minutes,
-                self.cfg.mic,
-                self.cfg.active
-            ));
+    }
+    pub fn status(&self) -> Status {
+        self.shared.lock().unwrap().clone()
+    }
+    /// A message from the recorder, to show once.
+    pub fn notice(&self) -> Option<(bool, String)> {
+        self.shared.lock().unwrap().notice.take()
+    }
+    /// Returns false when the app should close.
+    pub fn dispatch(&mut self, command: Command) -> Result<bool> {
+        match command {
+            Command::SaveReplay => {
+                let seconds = self.cfg.minutes * 60;
+                self.tx.send(Action::Save(Some(seconds)))?;
+            }
+            Command::Save(seconds) => self.tx.send(Action::Save(seconds))?,
+            Command::Apply(next) => self.apply(next)?,
+            Command::OpenClips => {
+                os::create_dir(&self.cfg.root)?;
+                os::open(&self.cfg.root);
+            }
+            Command::ChooseFolder => {
+                // The dialog gets its own thread so that shortcuts keep working while it is open.
+                if self.picker.is_none() {
+                    let current = self.cfg.root.clone();
+                    self.picker = Some(thread::spawn(move || os::pick_folder(&current)));
+                }
+            }
+            Command::StartAtSignIn(on) => os::start_at_sign_in(on)?,
+            Command::OpenLog => os::open(&state_dir().join("RustClipper.log")),
+            Command::Quit => return Ok(false),
         }
         Ok(true)
+    }
+    fn apply(&mut self, next: Settings) -> Result<()> {
+        if next == self.cfg {
+            return Ok(());
+        }
+        next.save()?;
+        self.tx.send(Action::Apply(next.clone()))?;
+        self.cfg = next;
+        log(format!(
+            "Settings / {} / {} min / mic {} / active {} / {}",
+            self.cfg.screen(),
+            self.cfg.minutes,
+            self.cfg.mic,
+            self.cfg.active,
+            self.cfg.root.display()
+        ));
+        Ok(())
+    }
+    /// Move to the folder from the picker, once it has closed. Returns a message to show.
+    pub fn take_folder(&mut self) -> Result<Option<String>> {
+        let Some(picker) = self.picker.take_if(|p| p.is_finished()) else {
+            return Ok(None);
+        };
+        let Some(root) = picker.join().unwrap_or(Ok(None))? else {
+            return Ok(None);
+        };
+        let next = Settings {
+            root,
+            ..self.cfg.clone()
+        };
+        os::create_dir(&next.buffer())
+            .with_context(|| format!("Cannot save clips in {}", next.root.display()))?;
+        self.apply(next)?;
+        let root = self.cfg.root.display();
+        Ok(Some(format!("New clips will go to {root}")))
     }
 }
 
@@ -301,20 +268,33 @@ mod tests {
             ..Default::default()
         };
         let rows = menu(&s, &Status::default(), "Alt+F10");
-        assert!(rows.contains(&item(SAVE, "Save last 2 min", "Alt+F10")));
-        let Some(Row::Group { rows: recent, .. }) =
-            rows.iter().find(|r| matches!(r, Row::Group { .. }))
-        else {
-            panic!("No recent saves")
-        };
-        assert_eq!(recent.len(), 4, "30 s, 1 min, 2 min and everything");
-        let picked: Vec<_> = rows
+        let save = Row::Item("Save last 2 min\tAlt+F10".into(), Command::SaveReplay);
+        assert!(rows.contains(&save));
+        let save = Row::Item("Save last 2 min".into(), Command::SaveReplay);
+        assert!(menu(&s, &Status::default(), "").contains(&save));
+        let submenus: Vec<_> = rows
             .iter()
             .filter_map(|r| match r {
-                Row::Choices { base, current, .. } => Some(base + current.unwrap()),
+                Row::Submenu(_, rows) => Some(rows),
                 _ => None,
             })
             .collect();
-        assert_eq!(picked, [21, 41, 51, 61]);
+        assert_eq!(
+            submenus[0].len(),
+            4,
+            "30 s, 1 min, 2 min and everything buffered"
+        );
+        let picked: Vec<_> = submenus[1..]
+            .iter()
+            .flat_map(|rows| rows.iter())
+            .filter_map(|r| match r {
+                Row::Check(text, true, command) => {
+                    assert_eq!(*command, Command::Apply(s.clone()));
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(picked, ["2 min", "1440p", "60 fps", "Balanced"]);
     }
 }

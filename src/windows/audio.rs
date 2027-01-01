@@ -3,34 +3,31 @@ use crate::{
     audio::{RATE, Track, sample_pos},
     os,
 };
-use anyhow::{Context, Result, ensure};
-use std::ptr::null_mut;
+use anyhow::{Context, Result};
+use std::{process::ChildStdin, ptr::null_mut};
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
 /// How far the mixer runs behind live, in samples. Late packets need this long to arrive.
 pub const LAG: u64 = 7200;
 
-/// Keeps COM initialized on the audio thread. Drop every Input first.
-pub struct Host;
+/// FFmpeg keeps up here, so the mixer writes to it directly.
+pub fn output(pipe: ChildStdin) -> ChildStdin {
+    pipe
+}
+/// Keeps COM running on the audio thread.
+pub struct Host(#[allow(dead_code)] os::Com);
 impl Host {
     pub fn new() -> Result<Self> {
-        let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        ensure!(com.is_ok(), "Could not initialize audio COM");
-        Ok(Self)
+        Ok(Self(os::Com::new(COINIT_MULTITHREADED)?))
     }
     /// Follow the default device. Returns true after connecting to a new one.
     pub fn refresh(&mut self, input: &mut Option<Input>, mic: bool) -> Result<bool> {
         let (device, id) = endpoint(mic)?;
-        if input.as_ref().is_some_and(|x| x.id == id) {
-            return Ok(false);
+        let new = input.as_ref().is_none_or(|x| x.id != id);
+        if new {
+            *input = Some(Input::new(device, id, mic)?);
         }
-        *input = Some(Input::new(device, id, mic)?);
-        Ok(true)
-    }
-}
-impl Drop for Host {
-    fn drop(&mut self) {
-        unsafe { CoUninitialize() }
+        Ok(new)
     }
 }
 pub struct Input {
@@ -50,10 +47,8 @@ fn endpoint(mic: bool) -> Result<(IMMDevice, String)> {
     unsafe {
         let devs: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = devs.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole)?;
-        let key = dev.GetId()?;
-        let id = key.to_string();
-        CoTaskMemFree(Some(key.0.cast()));
-        Ok((dev, id?))
+        let id = os::take_string(dev.GetId()?)?;
+        Ok((dev, id))
     }
 }
 impl Input {
@@ -86,7 +81,7 @@ impl Input {
         }
     }
     // Position both devices on the same Windows performance-counter timeline.
-    pub fn read(&mut self) -> Result<()> {
+    pub fn read(&mut self, mixed: u64) -> Result<()> {
         unsafe {
             for _ in 0..64 {
                 if self.capture.GetNextPacketSize()? == 0 {
@@ -111,7 +106,7 @@ impl Input {
                 } else {
                     None
                 };
-                self.track.put(measured, frames, samples);
+                self.track.put(measured, frames, samples, mixed);
                 self.capture.ReleaseBuffer(n)?;
             }
         }

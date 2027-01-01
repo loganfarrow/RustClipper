@@ -7,7 +7,10 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use pulseaudio::{Client, RecordStream, protocol::*};
 use std::{
-    sync::{Arc, Mutex},
+    io::{self, Write},
+    process::ChildStdin,
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::Duration,
 };
 
@@ -17,6 +20,28 @@ const FRAME: usize = 4;
 /// Ask for 10 ms packets.
 const PACKET: usize = RATE / 100 * FRAME;
 const LIMIT: Duration = Duration::from_secs(2);
+
+/// FFmpeg stops reading for seconds while the GPU starts. Write from a second thread, so the mixer
+/// can keep draining the devices. The thread ends when either side closes.
+pub fn output(mut pipe: ChildStdin) -> Backlog {
+    // 30 seconds of the mixer's 10 ms blocks.
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(3000);
+    thread::spawn(move || rx.iter().try_for_each(|b| pipe.write_all(&b)));
+    Backlog(tx)
+}
+pub struct Backlog(mpsc::SyncSender<Vec<u8>>);
+impl Write for Backlog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self.0.try_send(bytes.into()) {
+            Ok(()) => Ok(bytes.len()),
+            Err(mpsc::TrySendError::Full(_)) => Err(io::Error::other("FFmpeg fell behind")),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// One connection to the audio server, reopened after it restarts.
 pub struct Host(Option<Client>);
@@ -148,7 +173,7 @@ impl Input {
         self.delay = t.source_usec.min(200_000) * RATE as u64 / 1_000_000;
         Ok(())
     }
-    pub fn read(&mut self) -> Result<()> {
+    pub fn read(&mut self, mixed: u64) -> Result<()> {
         let at = {
             let mut q = self.queue.lock().unwrap();
             if q.bytes.is_empty() {
@@ -168,7 +193,7 @@ impl Input {
         );
         let frames = self.samples.len() / 2;
         let start = sample_pos(at).saturating_sub(self.delay + frames as u64);
-        self.track.put(start, frames, Some(&self.samples));
+        self.track.put(start, frames, Some(&self.samples), mixed);
         Ok(())
     }
 }

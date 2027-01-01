@@ -1,32 +1,47 @@
 use super::*;
-use anyhow::ensure;
-use std::{collections::VecDeque, process::Stdio};
+use std::process::{Command, Stdio};
 
 pub const RESERVE: u64 = 10_000_000_000;
+/// Seconds in each piece. FFmpeg cuts them to exactly this length.
 pub const STEP: u32 = 2;
-pub const EXTRA: u64 = 6_000;
+const EXTRA: u64 = 6_000;
 
-pub struct Chunk {
-    pub path: PathBuf,
-    pub end: u64,
-    pub expires: u64,
-    pub bytes: u64,
-    pub group: u64,
+struct Chunk {
+    path: PathBuf,
+    /// The FFmpeg run that made it, named after its start time in milliseconds.
+    run: u64,
+    /// Pieces with the same format share a clip.
+    format: String,
+    /// When the last frame was on screen, not when the file closed.
+    end: u64,
+    expires: u64,
+    bytes: u64,
+}
+/// Read the run, format and position from a name like `RustClipper-1798762274499-3840x2160x60-00000001.mkv`.
+fn parse(path: &Path) -> Option<(u64, &str, u64)> {
+    let name = path.file_name()?.to_str()?;
+    let name = name.strip_prefix("RustClipper-")?.strip_suffix(".mkv")?;
+    let (run, rest) = name.split_once('-')?;
+    let (format, seq) = rest.split_once('-')?;
+    Some((run.parse().ok()?, format, seq.parse().ok()?))
 }
 #[derive(Default)]
 pub struct Ring {
-    pub chunks: VecDeque<Chunk>,
+    chunks: Vec<Chunk>,
 }
 impl Ring {
-    pub fn add(&mut self, path: PathBuf, group: u64, minutes: u32, end: u64) -> Result<()> {
+    pub fn add(&mut self, path: PathBuf, minutes: u32) -> Result<()> {
+        let (run, format, seq) = parse(&path).context("Segment name")?;
         let bytes = path.metadata()?.len();
         ensure!(bytes > 0, "Empty video segment");
-        self.chunks.push_back(Chunk {
+        let end = run + (seq + 1) * STEP as u64 * 1000;
+        self.chunks.push(Chunk {
+            format: format.into(),
             path,
-            group,
-            bytes,
+            run,
             end,
             expires: end + minutes as u64 * 60_000 + EXTRA,
+            bytes,
         });
         Ok(())
     }
@@ -38,302 +53,236 @@ impl Ring {
     }
     pub fn sweep(&mut self, now: u64) {
         self.chunks.retain(|c| {
-            if now < c.expires {
-                return true;
-            }
-            if let Err(e) = fs::remove_file(&c.path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return true;
-            }
-            false
+            now < c.expires
+                || fs::remove_file(&c.path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
         })
     }
     pub fn stats(&self) -> (u32, u64) {
         (
             self.chunks.len() as u32 * STEP,
-            self.chunks.iter().map(|x| x.bytes).sum(),
+            self.chunks.iter().map(|c| c.bytes).sum(),
         )
     }
-    pub fn pin(&self, dir: &Path, seconds: u32, at: u64) -> Result<PathBuf> {
-        let mut selected: Vec<_> = self
-            .chunks
-            .iter()
-            .filter(|x| x.end > at.saturating_sub(seconds as u64 * 1000) && x.end <= at + 5000)
-            .collect();
-        if seconds == 0 {
-            selected = self.chunks.iter().collect()
-        }
-        if selected.is_empty() {
-            bail!("The replay is still filling")
-        }
-        let max = seconds.div_ceil(STEP) as usize;
-        if max > 0 && selected.len() > max {
-            selected.drain(..selected.len() - max);
-        }
-        let bytes: u64 = selected.iter().map(|x| x.bytes).sum();
-        fs::create_dir_all(dir)?;
-        ensure!(
-            os::free(dir) > RESERVE + bytes,
-            "Saving would use the last 10 GB"
-        );
+    /// The buffer holds every frame up to this time.
+    pub fn end(&self) -> u64 {
+        self.chunks.last().map_or(0, |c| c.end)
+    }
+    /// Set aside the last `seconds` before `at`, or everything, in a job folder that outlives the buffer.
+    pub fn pin(&self, dir: &Path, seconds: Option<u32>, at: u64) -> Result<PathBuf> {
+        let from = seconds.map_or(0, |s| at.saturating_sub(s as u64 * 1000));
+        let mut selected: Vec<_> = self.chunks.iter().filter(|c| c.end > from).collect();
+        // The newest piece can run past `at`. Drop the oldest to keep the length.
+        let limit = seconds.map_or(usize::MAX, |s| s.div_ceil(STEP) as usize);
+        selected.drain(..selected.len().saturating_sub(limit));
+        ensure!(!selected.is_empty(), "The replay is still filling");
+
         let id = os::stamp();
         let making = dir.join(format!("building-{id}"));
         let ready = dir.join(format!("save-{id}"));
-        ensure!(!ready.exists(), "Already saving this moment");
-        fs::create_dir(&making)?;
-        let work = (|| -> Result<()> {
-            let mut parts: Vec<Vec<String>> = vec![];
-            let mut current = None;
-            for (i, c) in selected.iter().enumerate() {
-                if current != Some(c.group) {
-                    parts.push(vec![]);
-                    current = Some(c.group);
+        fs::create_dir_all(&making)?;
+        let work = || -> Result<()> {
+            for (i, part) in selected.chunk_by(|a, b| a.format == b.format).enumerate() {
+                let mut list = String::new();
+                for (n, c) in part.iter().enumerate() {
+                    let name = c.path.file_name().context("Segment name")?;
+                    let copy = making.join(name);
+                    // A link is instant and takes no space. Other drives and file systems need a copy.
+                    fs::hard_link(&c.path, &copy)
+                        .or_else(|_| fs::copy(&c.path, &copy).map(drop))
+                        .context("Setting the replay aside")?;
+                    list += &format!("file '{}'\n", name.display());
+                    // The last piece of a run can be cut short. Let it keep its own length.
+                    if part.get(n + 1).is_some_and(|next| next.run == c.run) {
+                        list += &format!("duration {STEP}\n");
+                    }
                 }
-                let name = format!("clip-{i:06}.mkv");
-                let path = making.join(&name);
-                fs::hard_link(&c.path, &path)
-                    .context("Could not pin buffer (the replay drive must support hard links)")?;
-                parts.last_mut().unwrap().push(name);
+                let mut file = fs::File::create(making.join(format!("part-{:02}.txt", i + 1)))?;
+                file.write_all(list.as_bytes())?;
+                file.sync_all()?;
             }
-            let mut file = fs::File::create(making.join("parts.json"))?;
-            file.write_all(&serde_json::to_vec(&parts)?)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&making, &ready)?;
-            Ok(())
-        })();
-        if let Err(e) = work {
-            clean_job(&making);
+            Ok(fs::rename(&making, &ready)?)
+        };
+        if let Err(e) = work() {
+            let _ = fs::remove_dir_all(&making);
             return Err(e);
         }
         Ok(ready)
     }
 }
-fn own_name(s: &str, prefix: &str, suffix: &str) -> bool {
-    s.strip_prefix(prefix)
-        .and_then(|n| n.strip_suffix(suffix))
-        .is_some_and(|n| {
-            !n.is_empty()
-                && n.bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b' ')
-        })
-}
-fn clean_job(dir: &Path) {
-    if let Ok(files) = fs::read_dir(dir) {
-        for f in files.flatten() {
-            let name = f.file_name();
-            let n = name.to_string_lossy();
-            if own_name(&n, "clip-", ".mkv")
-                || n == "parts.json"
-                || n == "concat.txt"
-                || own_name(&n, "video-", ".partial")
-            {
-                let _ = fs::remove_file(f.path());
-            }
-        }
-    }
-    let _ = fs::remove_dir(dir);
-}
-/// Only a segment with a successor is known to have been finalized by FFmpeg.
-/// Leave unrelated files alone. Recover within the configured time limit.
-pub fn recover(buffer: &Path, ring: &mut Ring, minutes: u32) -> Result<()> {
-    let mut files = vec![];
-    for f in fs::read_dir(buffer)?.flatten() {
-        if !f.file_type()?.is_file() {
-            continue;
-        }
-        let name = f.file_name();
-        let Some((run, num)) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("RustClipper-"))
-            .and_then(|s| s.strip_suffix(".mkv"))
-            .and_then(|s| s.split_once('-'))
-        else {
-            continue;
-        };
-        if run.len() != 13 || num.len() != 8 {
-            continue;
-        }
-        if let (Ok(id), Ok(seq)) = (run.parse::<u64>(), num.parse::<u64>()) {
-            files.push((id, seq, f.path()))
+
+/// Pick up after a crash or restart. Returns saves that still need exporting.
+pub fn recover(dir: &Path, ring: &mut Ring, minutes: u32) -> Result<Vec<PathBuf>> {
+    let (mut files, mut jobs) = (vec![], vec![]);
+    for path in fs::read_dir(dir)?.flatten().map(|f| f.path()) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("building-") {
+            let _ = fs::remove_dir_all(&path);
+        } else if name.starts_with("save-") {
+            jobs.push(path);
+        } else if let Some((run, _, seq)) = parse(&path) {
+            files.push((run, seq, path));
         }
     }
     files.sort();
-    let now = now_ms();
-    for (idx, (id, seq, path)) in files.iter().enumerate() {
-        let m = path.metadata()?;
-        let end = m.modified()?.duration_since(UNIX_EPOCH)?.as_millis() as u64;
-        let complete = files
-            .get(idx + 1)
-            .is_some_and(|(g, n, _)| g == id && *n == seq + 1);
-        if complete && m.len() > 0 && end <= now && now - end < minutes as u64 * 60_000 + EXTRA {
-            ring.add(path.clone(), *id, minutes, end)?;
-        } else {
+    jobs.sort();
+    for (i, (run, seq, path)) in files.iter().enumerate() {
+        // FFmpeg only starts a piece after it finishes the one before.
+        let finished = files
+            .get(i + 1)
+            .is_some_and(|(r, n, _)| (*r, *n) == (*run, seq + 1));
+        if !finished || ring.add(path.clone(), minutes).is_err() {
             let _ = fs::remove_file(path);
         }
     }
+    ring.sweep(now_ms());
     if !ring.chunks.is_empty() {
-        log(format!(
-            "Recovered {} completed rolling segments",
-            ring.chunks.len()
-        ));
+        log(format!("Recovered {} pieces", ring.chunks.len()));
     }
-    Ok(())
+    Ok(jobs)
 }
-pub fn pending(dir: &Path) -> Vec<PathBuf> {
-    let mut jobs = vec![];
-    if let Ok(files) = fs::read_dir(dir) {
-        for f in files.flatten() {
-            if !f.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            let n = f.file_name().to_string_lossy().into_owned();
-            if own_name(&n, "save-", "") && f.path().join("parts.json").is_file() {
-                jobs.push(f.path())
-            }
-            if own_name(&n, "building-", "") {
-                clean_job(&f.path());
-            }
+
+/// Join each part of a pinned save into an MP4 in the clips folder, then delete the job.
+pub fn export(ffmpeg: &Path, clips: &Path, job: &Path) -> Result<Vec<PathBuf>> {
+    let name = job.file_name().context("Save folder")?.to_string_lossy();
+    let id = name.strip_prefix("save-").context("Save folder")?;
+    let (mut lists, mut total) = (vec![], 0);
+    for file in fs::read_dir(job)? {
+        let file = file?;
+        total += file.path().metadata()?.len();
+        if file.path().extension().is_some_and(|e| e == "txt") {
+            lists.push(file.path());
         }
     }
-    jobs.sort();
-    jobs
-}
-pub fn finish(cfg: &Settings, job: &Path) -> Result<(PathBuf, usize)> {
-    let name = job.file_name().context("Save folder")?.to_string_lossy();
-    ensure!(own_name(&name, "save-", ""), "Invalid job name");
-    let id = &name[5..];
-    let parts: Vec<Vec<String>> = serde_json::from_slice(&fs::read(job.join("parts.json"))?)?;
-    ensure!(!parts.is_empty(), "No video segments");
-    let mut result = None;
-    fs::create_dir_all(cfg.clips())?;
-    for (i, part) in parts.iter().enumerate() {
-        let suffix = if parts.len() == 1 {
+    lists.sort();
+    ensure!(!lists.is_empty(), "No video segments");
+    ensure!(
+        os::free(clips)? > RESERVE + total,
+        "Insufficient disk space for clip"
+    );
+    let mut saved = vec![];
+    for (i, list) in lists.iter().enumerate() {
+        let part = if lists.len() == 1 {
             String::new()
         } else {
             format!(" - Part {:02}", i + 1)
         };
-        let out = cfg.clips().join(format!("RustClipper {id}{suffix}.mp4"));
-        if result.is_none() {
-            result = Some(out.clone());
+        let out = clips.join(format!("RustClipper {id}{part}.mp4"));
+        // An interrupted export may have finished some parts already.
+        if !out.exists() {
+            let tmp = list.with_extension("mp4");
+            // Without -xerror, FFmpeg reports success after skipping a damaged piece.
+            let output = os::spawn(
+                Command::new(ffmpeg)
+                    .args(["-nostdin", "-y", "-hide_banner", "-loglevel", "error"])
+                    .args(["-xerror", "-f", "concat", "-i"])
+                    .arg(list)
+                    .args(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy"])
+                    .args(["-movflags", "+faststart"])
+                    .arg(&tmp)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped()),
+            )?
+            .wait_with_output()?;
+            ensure!(
+                output.status.success(),
+                "FFmpeg save failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fs::rename(tmp, &out)?;
         }
-        if out.exists() {
-            continue;
-        } // Already committed before interruption.
-        let mut list = String::new();
-        let mut total = 0;
-        for file in part {
-            ensure!(own_name(file, "clip-", ".mkv"), "Unexpected segment name");
-            total += job.join(file).metadata()?.len();
-            list.push_str(&format!("file '{file}'\nduration {STEP}.000000\n"));
-        }
-        ensure!(
-            total > 0 && os::free(job) > RESERVE + total,
-            "Insufficient disk space for clip"
-        );
-        fs::write(job.join("concat.txt"), list)?;
-        let tmp = job.join(format!("video-{i}.partial"));
-        let mut child = os::command(&cfg.ffmpeg)
-            .current_dir(job)
-            .args([
-                "-nostdin",
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "concat",
-                "-safe",
-                "1",
-                "-i",
-                "concat.txt",
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0",
-                "-c",
-                "copy",
-                "-movflags",
-                "+faststart",
-                "-f",
-                "mp4",
-            ])
-            .arg(&tmp)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let _job = match os::bind(&mut child) {
-            Ok(j) => j,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e);
-            }
-        };
-        let output = child.wait_with_output()?;
-        ensure!(
-            output.status.success(),
-            "FFmpeg save failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        ensure!(
-            tmp.metadata()?.len() > total / 2,
-            "Incomplete clip, preserved original segments"
-        );
-        // Commit without overwriting another file. Both folders are on the same volume.
-        fs::hard_link(&tmp, &out)?;
-        fs::remove_file(tmp)?;
+        saved.push(out);
     }
-    clean_job(job);
-    Ok((result.unwrap(), parts.len()))
+    // If this fails, the next launch finds the finished clips and tries again.
+    let _ = fs::remove_dir_all(job);
+    Ok(saved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn expiration_does_not_delete_a_pending_save() {
-        let dir = std::env::temp_dir().join(format!("RustClipper-pinned-{}", now_ms()));
+    fn temp(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("RustClipper-{name}-{}", now_ms()));
         fs::create_dir(&dir).unwrap();
-        let mut ring = Ring::default();
-        let clip = dir.join("test.mkv");
-        fs::write(&clip, [1u8, 2, 3]).unwrap();
-        ring.add(clip.clone(), 1, 10, 1000).unwrap();
-        let job = ring.pin(&dir, 600, 2000).unwrap();
-        ring.sweep(600_999);
-        assert!(clip.is_file());
-        ring.sweep(601_000 + EXTRA);
-        assert!(!clip.exists());
-        assert_eq!(fs::read(job.join("clip-000000.mkv")).unwrap(), [1u8, 2, 3]);
-        assert_eq!(pending(&dir), vec![job.clone()]);
-        clean_job(&job);
-        fs::remove_dir(dir).unwrap();
+        dir
+    }
+    fn chunk(dir: &Path, run: u64, format: &str, seq: u64) -> PathBuf {
+        let path = dir.join(format!("RustClipper-{run}-{format}-{seq:08}.mkv"));
+        fs::write(&path, [1u8, 2, 3]).unwrap();
+        path
     }
     #[test]
-    fn restart_recovers_finalized_segments_only() {
-        let dir = std::env::temp_dir().join(format!("RustClipper-recovery-{}", now_ms()));
-        fs::create_dir(&dir).unwrap();
-        for suffix in ["00000001", "00000002"] {
-            fs::write(
-                dir.join(format!("RustClipper-1750000000000-{suffix}.mkv")),
-                [1, 2, 3],
-            )
-            .unwrap();
-        }
+    fn expiration_does_not_delete_a_pending_save() {
+        let dir = temp("pinned");
         let mut ring = Ring::default();
-        recover(&dir, &mut ring, 10).unwrap();
+        let clip = chunk(&dir, 0, "4x4x60", 0);
+        ring.add(clip.clone(), 10).unwrap();
+        assert_eq!(ring.end(), 2000);
+        let job = ring.pin(&dir, Some(600), 2000).unwrap();
+        ring.sweep(601_999);
+        assert!(clip.is_file());
+        ring.sweep(602_000 + EXTRA);
+        assert!(!clip.exists());
+        let kept = job.join("RustClipper-0-4x4x60-00000000.mkv");
+        assert_eq!(fs::read(kept).unwrap(), [1u8, 2, 3]);
+        assert_eq!(recover(&dir, &mut ring, 10).unwrap(), [job]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_save_keeps_the_newest_pieces_and_splits_between_formats() {
+        let dir = temp("parts");
+        let mut ring = Ring::default();
+        for (run, format, seq) in [
+            (0, "4x4x30", 0),
+            (0, "4x4x30", 1),
+            (4_000, "4x4x60", 0),
+            (4_000, "4x4x60", 1),
+            (10_000, "4x4x60", 0),
+            (10_000, "4x4x60", 1),
+        ] {
+            ring.add(chunk(&dir, run, format, seq), 10).unwrap();
+        }
+        let list = |job: &Path, n| fs::read_to_string(job.join(format!("part-{n:02}.txt")));
+        // The key press falls inside the last piece, which ends at 14 s.
+        let job = ring.pin(&dir, Some(6), 13_000).unwrap();
+        assert_eq!(
+            list(&job, 1).unwrap(),
+            "file 'RustClipper-4000-4x4x60-00000001.mkv'\n\
+             file 'RustClipper-10000-4x4x60-00000000.mkv'\nduration 2\n\
+             file 'RustClipper-10000-4x4x60-00000001.mkv'\n"
+        );
+        assert!(list(&job, 2).is_err());
+        fs::remove_dir_all(job).unwrap();
+        let job = ring.pin(&dir, None, 13_000).unwrap();
+        assert_eq!(list(&job, 1).unwrap().matches("file").count(), 2);
+        assert_eq!(list(&job, 2).unwrap().matches("file").count(), 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn restart_recovers_finished_pieces_only() {
+        let dir = temp("recovery");
+        let now = now_ms();
+        let old = chunk(&dir, now - 3_600_000, "4x4x60", 0);
+        chunk(&dir, now - 3_600_000, "4x4x60", 1);
+        chunk(&dir, now - 10_000, "4x4x60", 0);
+        let unfinished = chunk(&dir, now - 10_000, "4x4x60", 1);
+        let other = dir.join("notes.txt");
+        fs::write(&other, "mine").unwrap();
+        fs::create_dir(dir.join("building-1")).unwrap();
+        let mut ring = Ring::default();
+        assert!(recover(&dir, &mut ring, 10).unwrap().is_empty());
         assert_eq!(ring.stats(), (2, 3));
-        ring.sweep(u64::MAX);
-        fs::remove_dir(dir).unwrap();
+        assert!(!old.exists() && !unfinished.exists() && other.exists());
+        assert!(!dir.join("building-1").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn shortening_keeps_existing_audio_and_video() {
         let mut r = Ring::default();
-        r.chunks.push_back(Chunk {
+        r.chunks.push(Chunk {
             path: "ignored".into(),
-            group: 1,
+            run: 1,
+            format: String::new(),
             bytes: 6,
             end: 0,
             expires: 606_000,
@@ -343,11 +292,5 @@ mod tests {
         assert_eq!(r.stats(), (2, 6));
         r.extend(20);
         assert_eq!(r.chunks[0].expires, 1_206_000);
-    }
-    #[test]
-    fn rejects_non_segment_names() {
-        assert!(!own_name("../../test", "clip-", ".mkv"));
-        assert!(!own_name("RustClipper-other.mkv", "RustClipper-", ".mkv"));
-        assert!(own_name("RustClipper-123-0001.mkv", "RustClipper-", ".mkv"));
     }
 }

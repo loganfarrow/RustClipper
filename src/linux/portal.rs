@@ -1,24 +1,29 @@
-//! Screen sharing permission on Wayland.
-use super::{capture::View, wait};
+//! Dialogs that belong to the desktop: screen sharing on Wayland and the folder picker.
+use super::{APP_ID, wait};
 use crate::{Result, log, state_dir};
 use anyhow::{Context, bail};
 use ashpd::{
     Error,
     desktop::{
         PersistMode, ResponseError, Session,
+        file_chooser::SelectedFiles,
         screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
     },
 };
 use futures_util::{FutureExt, StreamExt};
 use std::{
+    ffi::OsString,
     fs,
     future::poll_fn,
     io::Write,
-    os::{fd::OwnedFd, unix::fs::OpenOptionsExt},
-    path::PathBuf,
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStringExt, fs::OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
@@ -31,6 +36,50 @@ const LIMIT: Duration = Duration::from_secs(5);
 /// Long enough to find the dialog. Nothing else in the recorder waits on it.
 const ANSWER: Duration = Duration::from_secs(60 * 60);
 
+/// Tell the portal which app this is. Call it before any other request.
+pub fn register() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        // Older portals have no registry and identify the app on their own, so failure is fine.
+        let app = async { ashpd::register_host_app(APP_ID.try_into()?).await };
+        let _ = wait(Duration::from_secs(3), app);
+    });
+}
+/// Show the desktop's folder picker. Returns None if it was cancelled.
+pub fn pick_folder(current: &Path) -> Result<Option<PathBuf>> {
+    register();
+    let answer = wait(ANSWER, async {
+        SelectedFiles::open_file()
+            .title("Choose where RustClipper saves clips")
+            .directory(true)
+            .current_folder(current)?
+            .send()
+            .await?
+            .response()
+    })?;
+    let files = match answer {
+        Err(Error::Response(ResponseError::Cancelled)) => return Ok(None),
+        answer => answer.context("Opening the folder picker")?,
+    };
+    let uri = files.uris().first().context("No folder was chosen")?;
+    Ok(Some(local_path(uri.as_str())?))
+}
+fn local_path(uri: &str) -> Result<PathBuf> {
+    let path = uri.strip_prefix("file://").context("Not a local folder")?;
+    let mut bytes = vec![];
+    let mut rest = path.bytes();
+    while let Some(b) = rest.next() {
+        bytes.push(match b {
+            b'%' => {
+                let hex = [rest.next(), rest.next()].map(|d| d.unwrap_or_default());
+                u8::from_str_radix(std::str::from_utf8(&hex)?, 16)?
+            }
+            b => b,
+        });
+    }
+    Ok(OsString::from_vec(bytes).into())
+}
+
 type Closed = Pin<Box<dyn Future<Output = ()> + Send>>;
 struct Cast {
     proxy: Screencast,
@@ -38,7 +87,6 @@ struct Cast {
     /// Finishes when the desktop ends the session.
     closed: Closed,
     node: u32,
-    size: Option<(u32, u32)>,
 }
 impl Cast {
     fn close(self) {
@@ -63,7 +111,8 @@ enum State {
 #[derive(Default)]
 pub struct Portal(State);
 impl Portal {
-    pub fn poll(&mut self) -> View {
+    /// Why there is no screen to record, or None once one is shared.
+    pub fn poll(&mut self) -> Option<String> {
         match &mut self.0 {
             State::Idle => self.ask(),
             State::Asking(rx) => match rx.try_recv() {
@@ -85,10 +134,10 @@ impl Portal {
             State::Failed(..) | State::Stopped(_) => {}
         }
         match &self.0 {
-            State::Live(_) => View::Ready,
-            State::Failed(why, _) => View::Waiting(why.clone()),
-            State::Stopped(why) => View::Waiting((*why).into()),
-            _ => View::Waiting("Choose a screen in the desktop's sharing dialog".into()),
+            State::Live(_) => None,
+            State::Failed(why, _) => Some(why.clone()),
+            State::Stopped(why) => Some((*why).into()),
+            _ => Some("Choose a screen in the desktop's sharing dialog".into()),
         }
     }
     fn fail(&mut self, why: String) {
@@ -99,6 +148,7 @@ impl Portal {
     fn ask(&mut self) {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
+            register();
             let answer = wait(ANSWER, request()).and_then(|r| r);
             // Recording was paused before the answer arrived.
             if let Err(mpsc::SendError(Ok(Outcome::Shared(cast)))) = tx.send(answer) {
@@ -112,23 +162,22 @@ impl Portal {
             cast.close();
         }
     }
-    pub fn stream(&self) -> Result<(u32, Option<(u32, u32)>)> {
+    /// Open a new connection to the shared screen. Also returns its PipeWire node.
+    pub fn stream(&mut self) -> Result<(OwnedFd, u32)> {
         let State::Live(cast) = &self.0 else {
             bail!("No shared screen")
         };
-        Ok((cast.node, cast.size))
-    }
-    /// Each recording session opens its own connection to the shared screen.
-    pub fn remote(&self) -> Result<OwnedFd> {
-        let State::Live(cast) = &self.0 else {
-            bail!("No shared screen")
-        };
-        wait(
-            LIMIT,
-            cast.proxy
-                .open_pipe_wire_remote(&cast.session, Default::default()),
-        )?
-        .context("Connecting to the shared screen")
+        let request = cast
+            .proxy
+            .open_pipe_wire_remote(&cast.session, Default::default());
+        match wait(LIMIT, request).and_then(|r| Ok(r?)) {
+            Ok(remote) => Ok((remote, cast.node)),
+            Err(e) => {
+                // The desktop forgot this session. Ask for the screen again.
+                self.release();
+                Err(e).context("Connecting to the shared screen")
+            }
+        }
     }
 }
 fn token_file() -> PathBuf {
@@ -215,12 +264,20 @@ async fn request() -> Result<Outcome> {
     let stream = streams.streams().first().context("No screen was shared")?;
     Ok(Outcome::Shared(Box::new(Cast {
         node: stream.pipe_wire_node_id(),
-        size: stream
-            .size()
-            .and_then(|(w, h)| Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?)))
-            .filter(|&(w, h)| w > 0 && h > 0),
         proxy,
         session,
         closed,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn chosen_folders_can_have_any_name() {
+        let path = local_path("file:///mnt/My%20Clips/%C3%A9t%C3%A9").unwrap();
+        assert_eq!(path, Path::new("/mnt/My Clips/été"));
+        assert!(local_path("smb://nas/clips").is_err());
+        assert!(local_path("file:///bad%2").is_err());
+    }
 }
